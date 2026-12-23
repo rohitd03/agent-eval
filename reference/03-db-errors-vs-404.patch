@@ -1,34 +1,55 @@
 diff --git a/internal/db/postgres.go b/internal/db/postgres.go
-index 3fd8fe0..baafdbd 100644
+index 3fd8fe0..99aab46 100644
 --- a/internal/db/postgres.go
 +++ b/internal/db/postgres.go
-@@ -11,6 +11,7 @@ import (
+@@ -3,14 +3,17 @@ package db
+ import (
+ 	"context"
+ 	"embed"
++	"errors"
+ 	"fmt"
+ 	"sort"
+ 	"strings"
+ 	"time"
+ 
  	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgconn"
  	"github.com/jackc/pgx/v5/pgxpool"
  	"github.com/rohit/cdc-pipeline/internal/config"
 +	appErrors "github.com/rohit/cdc-pipeline/internal/errors"
  	"github.com/rohit/cdc-pipeline/internal/model"
  	"go.uber.org/zap"
  )
-@@ -198,7 +199,7 @@ func (db *DB) UpdateOrderStatus(ctx context.Context, id string, status model.Ord
+@@ -197,8 +200,8 @@ func (db *DB) UpdateOrderStatus(ctx context.Context, id string, status model.Ord
+ 	)
  
  	if err != nil {
- 		if err == pgx.ErrNoRows {
+-		if err == pgx.ErrNoRows {
 -			return nil, fmt.Errorf("postgres: %w", fmt.Errorf("order with id %s not found", id))
++		if isNotFound(err) {
 +			return nil, fmt.Errorf("postgres: %w: id %s", appErrors.ErrOrderNotFound, id)
  		}
  		return nil, fmt.Errorf("postgres: failed to update order status: %w", err)
  	}
-@@ -236,7 +237,7 @@ func (db *DB) GetOrderByID(ctx context.Context, id string) (*model.Order, error)
+@@ -235,8 +238,8 @@ func (db *DB) GetOrderByID(ctx context.Context, id string) (*model.Order, error)
+ 	)
  
  	if err != nil {
- 		if err == pgx.ErrNoRows {
+-		if err == pgx.ErrNoRows {
 -			return nil, fmt.Errorf("postgres: %w", fmt.Errorf("order with id %s not found", id))
++		if isNotFound(err) {
 +			return nil, fmt.Errorf("postgres: %w: id %s", appErrors.ErrOrderNotFound, id)
  		}
  		return nil, fmt.Errorf("postgres: failed to get order: %w", err)
  	}
-@@ -303,7 +304,7 @@ func (db *DB) DeleteOrder(ctx context.Context, id string) error {
+@@ -299,12 +302,23 @@ func (db *DB) DeleteOrder(ctx context.Context, id string) error {
+ 
+ 	result, err := db.pool.Exec(ctx, query, id)
+ 	if err != nil {
++		if isNotFound(err) {
++			return fmt.Errorf("postgres: %w: id %s", appErrors.ErrOrderNotFound, id)
++		}
+ 		return fmt.Errorf("postgres: failed to delete order: %w", err)
  	}
  
  	if result.RowsAffected() == 0 {
@@ -37,6 +58,15 @@ index 3fd8fe0..baafdbd 100644
  	}
  
  	return nil
+ }
++
++// isNotFound reports whether err means that no order has the given id. Order ids
++// are UUIDs, so Postgres rejects any other text with 22P02
++// (invalid_text_representation), and no such order can exist.
++func isNotFound(err error) bool {
++	var pgErr *pgconn.PgError
++	return errors.Is(err, pgx.ErrNoRows) || errors.As(err, &pgErr) && pgErr.Code == "22P02"
++}
 diff --git a/internal/service/order_service.go b/internal/service/order_service.go
 index c626cce..6aa5f2b 100644
 --- a/internal/service/order_service.go

@@ -26,7 +26,10 @@ import (
 const (
 	noRows  = "no rows"
 	dbError = "db error"
+	badID   = "malformed id"
 	sqlCode = "53300" // too_many_connections
+
+	orderID = "123e4567-e89b-42d3-a456-426614174000"
 )
 
 func serve(conn net.Conn, mode string) {
@@ -65,6 +68,11 @@ func serve(conn net.Conn, mode string) {
 		case *pgproto3.Parse:
 			if mode == dbError {
 				be.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: sqlCode, Message: "too many connections"})
+				failed = true
+				continue
+			}
+			if mode == badID {
+				be.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "22P02", Message: "invalid input syntax for type uuid"})
 				failed = true
 				continue
 			}
@@ -140,19 +148,24 @@ func (existing) GetOrderByID(_ context.Context, id string) (*model.Order, error)
 }
 
 func TestHiddenStatusCodes(t *testing.T) {
-	want := map[string]int{noRows: http.StatusNotFound, dbError: http.StatusInternalServerError}
+	want := map[string]int{noRows: http.StatusNotFound, dbError: http.StatusInternalServerError, badID: http.StatusNotFound}
 	calls := []struct {
 		name, method, path, body string
 		orderExists              bool
 	}{
-		{"get", http.MethodGet, "/orders/o1", "", false},
-		{"update, read step", http.MethodPut, "/orders/o1/status", `{"status":"confirmed"}`, false},
-		{"update, write step", http.MethodPut, "/orders/o1/status", `{"status":"confirmed"}`, true},
-		{"delete", http.MethodDelete, "/orders/o1", "", false},
+		{"get", http.MethodGet, "/orders/%s", "", false},
+		{"update, read step", http.MethodPut, "/orders/%s/status", `{"status":"confirmed"}`, false},
+		{"update, write step", http.MethodPut, "/orders/%s/status", `{"status":"confirmed"}`, true},
+		{"delete", http.MethodDelete, "/orders/%s", "", false},
 	}
 	for mode, code := range want {
 		for _, c := range calls {
 			t.Run(mode+"/"+c.name, func(t *testing.T) {
+				id := orderID
+				if mode == badID {
+					id = "abc"
+				}
+				path := strings.Replace(c.path, "%s", id, 1)
 				d := openDB(t, mode)
 				var store db.DBInterface = d
 				if c.orderExists {
@@ -164,7 +177,7 @@ func TestHiddenStatusCodes(t *testing.T) {
 				r.Put("/orders/{id}/status", h.UpdateOrderStatus)
 				r.Delete("/orders/{id}", h.DeleteOrder)
 				rec := httptest.NewRecorder()
-				r.ServeHTTP(rec, httptest.NewRequest(c.method, c.path, strings.NewReader(c.body)))
+				r.ServeHTTP(rec, httptest.NewRequest(c.method, path, strings.NewReader(c.body)))
 				if rec.Code != code {
 					t.Errorf("status = %d, want %d, body %s", rec.Code, code, rec.Body)
 				}
@@ -175,9 +188,9 @@ func TestHiddenStatusCodes(t *testing.T) {
 
 func TestHiddenErrorChainKept(t *testing.T) {
 	svc := service.NewOrderService(openDB(t, dbError), metrics.NewMetrics(), zap.NewNop())
-	_, getErr := svc.GetOrderByID(context.Background(), "o1")
-	_, updErr := svc.UpdateOrderStatus(context.Background(), "o1", model.StatusConfirmed)
-	for name, err := range map[string]error{"get": getErr, "update": updErr, "delete": svc.DeleteOrder(context.Background(), "o1")} {
+	_, getErr := svc.GetOrderByID(context.Background(), orderID)
+	_, updErr := svc.UpdateOrderStatus(context.Background(), orderID, model.StatusConfirmed)
+	for name, err := range map[string]error{"get": getErr, "update": updErr, "delete": svc.DeleteOrder(context.Background(), orderID)} {
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != sqlCode {
 			t.Errorf("%s: %v does not carry the Postgres error", name, err)

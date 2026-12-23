@@ -1,5 +1,5 @@
 diff --git a/internal/consumer/kafka_consumer.go b/internal/consumer/kafka_consumer.go
-index 117697d..fd56ca0 100644
+index 117697d..83dc570 100644
 --- a/internal/consumer/kafka_consumer.go
 +++ b/internal/consumer/kafka_consumer.go
 @@ -3,6 +3,7 @@ package consumer
@@ -45,7 +45,17 @@ index 117697d..fd56ca0 100644
  	handler    MessageHandler
  	metrics    *metrics.Metrics
  	logger     *zap.Logger
-@@ -106,7 +122,11 @@ func (c *Consumer) Start(ctx context.Context) error {
+@@ -54,6 +70,9 @@ func NewConsumer(cfg *config.KafkaConfig, handler MessageHandler, metrics *metri
+ 		Addr:     kafka.TCP(cfg.Brokers...),
+ 		Topic:    cfg.DLQTopic,
+ 		Balancer: &kafka.LeastBytes{},
++		// Offsets are committed once a DLQ write succeeds, so wait for Kafka to
++		// confirm it. The default does not, and hides rejected writes.
++		RequiredAcks: kafka.RequireAll,
+ 		Logger: kafka.LoggerFunc(func(msg string, args ...interface{}) {
+ 			logger.Debug(fmt.Sprintf(msg, args...))
+ 		}),
+@@ -106,7 +125,11 @@ func (c *Consumer) Start(ctx context.Context) error {
  			return c.Close()
  		default:
  			if err := c.consumeMessage(consumeCtx); err != nil {
@@ -58,7 +68,7 @@ index 117697d..fd56ca0 100644
  					c.logger.Info("context cancelled during message consumption")
  					return c.Close()
  				}
-@@ -148,6 +168,11 @@ func (c *Consumer) consumeMessage(ctx context.Context) error {
+@@ -148,6 +171,11 @@ func (c *Consumer) consumeMessage(ctx context.Context) error {
  	// Record processing duration
  	c.metrics.KafkaProcessingDuration.WithLabelValues(msg.Topic).Observe(time.Since(start).Seconds())
  
@@ -70,7 +80,7 @@ index 117697d..fd56ca0 100644
  	if err != nil {
  		c.logger.Error("failed to process message after retries",
  			zap.Error(err),
-@@ -156,7 +181,10 @@ func (c *Consumer) consumeMessage(ctx context.Context) error {
+@@ -156,7 +184,10 @@ func (c *Consumer) consumeMessage(ctx context.Context) error {
  
  		// Send to DLQ
  		if dlqErr := c.sendToDLQ(ctx, msg, err); dlqErr != nil {
@@ -82,7 +92,7 @@ index 117697d..fd56ca0 100644
  		}
  
  		c.metrics.KafkaProcessingErrors.WithLabelValues(c.config.Topic, "processing_error").Inc()
-@@ -191,7 +219,11 @@ func (c *Consumer) processWithRetry(ctx context.Context, message []byte) error {
+@@ -191,7 +222,11 @@ func (c *Consumer) processWithRetry(ctx context.Context, message []byte) error {
  				zap.Int("attempt", attempt),
  				zap.Duration("backoff", backoff),
  			)
