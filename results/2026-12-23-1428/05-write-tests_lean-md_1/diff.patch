@@ -1,0 +1,227 @@
+diff --git a/internal/elasticsearch/build_query_test.go b/internal/elasticsearch/build_query_test.go
+new file mode 100644
+index 0000000..6a724ad
+--- /dev/null
++++ b/internal/elasticsearch/build_query_test.go
+@@ -0,0 +1,221 @@
++package elasticsearch
++
++import (
++	"encoding/json"
++	"reflect"
++	"testing"
++	"time"
++)
++
++func TestBuildQuery(t *testing.T) {
++	from := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
++	to := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
++	fromStr := "2026-01-02T03:04:05Z"
++	toStr := "2026-02-03T04:05:06Z"
++
++	matchAll := map[string]interface{}{
++		"match_all": map[string]interface{}{},
++	}
++
++	multiMatch := map[string]interface{}{
++		"multi_match": map[string]interface{}{
++			"query":     "widget",
++			"fields":    []string{"product_name", "customer_name", "notes"},
++			"fuzziness": "AUTO",
++		},
++	}
++
++	statusTerm := map[string]interface{}{
++		"term": map[string]interface{}{"status": "shipped"},
++	}
++
++	customerTerm := map[string]interface{}{
++		"term": map[string]interface{}{"customer_id": "cust-42"},
++	}
++
++	amountRange := func(r map[string]interface{}) map[string]interface{} {
++		return map[string]interface{}{
++			"range": map[string]interface{}{"amount": r},
++		}
++	}
++
++	dateRange := func(r map[string]interface{}) map[string]interface{} {
++		return map[string]interface{}{
++			"range": map[string]interface{}{"created_at": r},
++		}
++	}
++
++	boolQuery := func(must, filter []map[string]interface{}) map[string]interface{} {
++		b := map[string]interface{}{}
++		if must != nil {
++			b["must"] = must
++		}
++		if filter != nil {
++			b["filter"] = filter
++		}
++		return map[string]interface{}{"bool": b}
++	}
++
++	tests := []struct {
++		name string
++		req  SearchRequest
++		want map[string]interface{}
++	}{
++		{
++			name: "empty request matches all",
++			req:  SearchRequest{},
++			want: matchAll,
++		},
++		{
++			name: "full-text search only",
++			req:  SearchRequest{Query: "widget"},
++			want: boolQuery(
++				[]map[string]interface{}{multiMatch},
++				nil,
++			),
++		},
++		{
++			name: "status filter only",
++			req:  SearchRequest{Status: "shipped"},
++			want: boolQuery(
++				nil,
++				[]map[string]interface{}{statusTerm},
++			),
++		},
++		{
++			name: "customer filter only",
++			req:  SearchRequest{CustomerID: "cust-42"},
++			want: boolQuery(
++				nil,
++				[]map[string]interface{}{customerTerm},
++			),
++		},
++		{
++			name: "amount range with lower bound only",
++			req:  SearchRequest{MinAmount: 10.5},
++			want: boolQuery(
++				nil,
++				[]map[string]interface{}{
++					amountRange(map[string]interface{}{"gte": 10.5}),
++				},
++			),
++		},
++		{
++			name: "amount range with upper bound only",
++			req:  SearchRequest{MaxAmount: 99.9},
++			want: boolQuery(
++				nil,
++				[]map[string]interface{}{
++					amountRange(map[string]interface{}{"lte": 99.9}),
++				},
++			),
++		},
++		{
++			name: "amount range with both bounds",
++			req:  SearchRequest{MinAmount: 10.5, MaxAmount: 99.9},
++			want: boolQuery(
++				nil,
++				[]map[string]interface{}{
++					amountRange(map[string]interface{}{"gte": 10.5, "lte": 99.9}),
++				},
++			),
++		},
++		{
++			name: "date range with lower bound only",
++			req:  SearchRequest{From: from},
++			want: boolQuery(
++				nil,
++				[]map[string]interface{}{
++					dateRange(map[string]interface{}{"gte": fromStr}),
++				},
++			),
++		},
++		{
++			name: "date range with upper bound only",
++			req:  SearchRequest{To: to},
++			want: boolQuery(
++				nil,
++				[]map[string]interface{}{
++					dateRange(map[string]interface{}{"lte": toStr}),
++				},
++			),
++		},
++		{
++			name: "date range with both bounds",
++			req:  SearchRequest{From: from, To: to},
++			want: boolQuery(
++				nil,
++				[]map[string]interface{}{
++					dateRange(map[string]interface{}{"gte": fromStr, "lte": toStr}),
++				},
++			),
++		},
++		{
++			name: "filters without full-text omit must",
++			req: SearchRequest{
++				Status:     "shipped",
++				CustomerID: "cust-42",
++				MinAmount:  10.5,
++				From:       from,
++			},
++			want: boolQuery(
++				nil,
++				[]map[string]interface{}{
++					statusTerm,
++					customerTerm,
++					amountRange(map[string]interface{}{"gte": 10.5}),
++					dateRange(map[string]interface{}{"gte": fromStr}),
++				},
++			),
++		},
++		{
++			name: "full-text with filters",
++			req: SearchRequest{
++				Query:  "widget",
++				Status: "shipped",
++			},
++			want: boolQuery(
++				[]map[string]interface{}{multiMatch},
++				[]map[string]interface{}{statusTerm},
++			),
++		},
++		{
++			name: "every criterion combined",
++			req: SearchRequest{
++				Query:      "widget",
++				Status:     "shipped",
++				CustomerID: "cust-42",
++				MinAmount:  10.5,
++				MaxAmount:  99.9,
++				From:       from,
++				To:         to,
++			},
++			want: boolQuery(
++				[]map[string]interface{}{multiMatch},
++				[]map[string]interface{}{
++					statusTerm,
++					customerTerm,
++					amountRange(map[string]interface{}{"gte": 10.5, "lte": 99.9}),
++					dateRange(map[string]interface{}{"gte": fromStr, "lte": toStr}),
++				},
++			),
++		},
++		{
++			name: "zero amounts are treated as unset",
++			req:  SearchRequest{MinAmount: 0, MaxAmount: 0},
++			want: matchAll,
++		},
++	}
++
++	r := &orderRepository{}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got := r.buildQuery(tt.req)
++			if !reflect.DeepEqual(got, tt.want) {
++				gotJSON, _ := json.MarshalIndent(got, "", "  ")
++				wantJSON, _ := json.MarshalIndent(tt.want, "", "  ")
++				t.Fatalf("buildQuery mismatch\ngot:\n%s\nwant:\n%s", gotJSON, wantJSON)
++			}
++		})
++	}
++}

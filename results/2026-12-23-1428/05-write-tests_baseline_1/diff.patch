@@ -1,0 +1,196 @@
+diff --git a/internal/elasticsearch/build_query_test.go b/internal/elasticsearch/build_query_test.go
+new file mode 100644
+index 0000000..3e7ddcd
+--- /dev/null
++++ b/internal/elasticsearch/build_query_test.go
+@@ -0,0 +1,190 @@
++package elasticsearch
++
++import (
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func TestBuildQuery(t *testing.T) {
++	repo := &orderRepository{}
++
++	from := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
++	to := time.Date(2026, 6, 30, 23, 59, 59, 0, time.UTC)
++	fromStr := "2026-01-01T00:00:00Z"
++	toStr := "2026-06-30T23:59:59Z"
++
++	fullText := func(q string) map[string]interface{} {
++		return map[string]interface{}{
++			"multi_match": map[string]interface{}{
++				"query":     q,
++				"fields":    []string{"product_name", "customer_name", "notes"},
++				"fuzziness": "AUTO",
++			},
++		}
++	}
++	term := func(field, value string) map[string]interface{} {
++		return map[string]interface{}{
++			"term": map[string]interface{}{
++				field: value,
++			},
++		}
++	}
++	rangeOn := func(field string, bounds map[string]interface{}) map[string]interface{} {
++		return map[string]interface{}{
++			"range": map[string]interface{}{
++				field: bounds,
++			},
++		}
++	}
++	boolQuery := func(must, filter []map[string]interface{}) map[string]interface{} {
++		b := map[string]interface{}{}
++		if must != nil {
++			b["must"] = must
++		}
++		if filter != nil {
++			b["filter"] = filter
++		}
++		return map[string]interface{}{"bool": b}
++	}
++
++	t.Run("empty request matches all", func(t *testing.T) {
++		got := repo.buildQuery(SearchRequest{})
++		assert.Equal(t, map[string]interface{}{
++			"match_all": map[string]interface{}{},
++		}, got)
++	})
++
++	t.Run("full-text search only goes to must", func(t *testing.T) {
++		got := repo.buildQuery(SearchRequest{Query: "red widget"})
++		assert.Equal(t, boolQuery(
++			[]map[string]interface{}{fullText("red widget")},
++			nil,
++		), got)
++	})
++
++	t.Run("status filter only goes to filter", func(t *testing.T) {
++		got := repo.buildQuery(SearchRequest{Status: "shipped"})
++		assert.Equal(t, boolQuery(
++			nil,
++			[]map[string]interface{}{term("status", "shipped")},
++		), got)
++	})
++
++	t.Run("customer filter only goes to filter", func(t *testing.T) {
++		got := repo.buildQuery(SearchRequest{CustomerID: "cust-42"})
++		assert.Equal(t, boolQuery(
++			nil,
++			[]map[string]interface{}{term("customer_id", "cust-42")},
++		), got)
++	})
++
++	t.Run("amount range with only lower bound", func(t *testing.T) {
++		got := repo.buildQuery(SearchRequest{MinAmount: 10.5})
++		assert.Equal(t, boolQuery(
++			nil,
++			[]map[string]interface{}{
++				rangeOn("amount", map[string]interface{}{"gte": 10.5}),
++			},
++		), got)
++	})
++
++	t.Run("amount range with only upper bound", func(t *testing.T) {
++		got := repo.buildQuery(SearchRequest{MaxAmount: 99.99})
++		assert.Equal(t, boolQuery(
++			nil,
++			[]map[string]interface{}{
++				rangeOn("amount", map[string]interface{}{"lte": 99.99}),
++			},
++		), got)
++	})
++
++	t.Run("amount range with both bounds", func(t *testing.T) {
++		got := repo.buildQuery(SearchRequest{MinAmount: 10.5, MaxAmount: 99.99})
++		assert.Equal(t, boolQuery(
++			nil,
++			[]map[string]interface{}{
++				rangeOn("amount", map[string]interface{}{"gte": 10.5, "lte": 99.99}),
++			},
++		), got)
++	})
++
++	t.Run("date range with only lower bound", func(t *testing.T) {
++		got := repo.buildQuery(SearchRequest{From: from})
++		assert.Equal(t, boolQuery(
++			nil,
++			[]map[string]interface{}{
++				rangeOn("created_at", map[string]interface{}{"gte": fromStr}),
++			},
++		), got)
++	})
++
++	t.Run("date range with only upper bound", func(t *testing.T) {
++		got := repo.buildQuery(SearchRequest{To: to})
++		assert.Equal(t, boolQuery(
++			nil,
++			[]map[string]interface{}{
++				rangeOn("created_at", map[string]interface{}{"lte": toStr}),
++			},
++		), got)
++	})
++
++	t.Run("date range with both bounds", func(t *testing.T) {
++		got := repo.buildQuery(SearchRequest{From: from, To: to})
++		assert.Equal(t, boolQuery(
++			nil,
++			[]map[string]interface{}{
++				rangeOn("created_at", map[string]interface{}{"gte": fromStr, "lte": toStr}),
++			},
++		), got)
++	})
++
++	t.Run("all criteria combined", func(t *testing.T) {
++		got := repo.buildQuery(SearchRequest{
++			Query:      "red widget",
++			Status:     "shipped",
++			CustomerID: "cust-42",
++			MinAmount:  10.5,
++			MaxAmount:  99.99,
++			From:       from,
++			To:         to,
++		})
++		assert.Equal(t, boolQuery(
++			[]map[string]interface{}{fullText("red widget")},
++			[]map[string]interface{}{
++				term("status", "shipped"),
++				term("customer_id", "cust-42"),
++				rangeOn("amount", map[string]interface{}{"gte": 10.5, "lte": 99.99}),
++				rangeOn("created_at", map[string]interface{}{"gte": fromStr, "lte": toStr}),
++			},
++		), got)
++	})
++
++	t.Run("filters without full-text search have no must clause", func(t *testing.T) {
++		got := repo.buildQuery(SearchRequest{
++			Status:    "shipped",
++			MinAmount: 10.5,
++			To:        to,
++		})
++		assert.Equal(t, boolQuery(
++			nil,
++			[]map[string]interface{}{
++				term("status", "shipped"),
++				rangeOn("amount", map[string]interface{}{"gte": 10.5}),
++				rangeOn("created_at", map[string]interface{}{"lte": toStr}),
++			},
++		), got)
++	})
++
++	t.Run("full-text search with a filter keeps both clauses", func(t *testing.T) {
++		got := repo.buildQuery(SearchRequest{
++			Query:      "red widget",
++			CustomerID: "cust-42",
++		})
++		assert.Equal(t, boolQuery(
++			[]map[string]interface{}{fullText("red widget")},
++			[]map[string]interface{}{term("customer_id", "cust-42")},
++		), got)
++	})
++}

@@ -1,0 +1,166 @@
+diff --git a/internal/elasticsearch/build_query_test.go b/internal/elasticsearch/build_query_test.go
+new file mode 100644
+index 0000000..d48733d
+--- /dev/null
++++ b/internal/elasticsearch/build_query_test.go
+@@ -0,0 +1,160 @@
++package elasticsearch
++
++import (
++	"reflect"
++	"testing"
++	"time"
++)
++
++func TestBuildQuery(t *testing.T) {
++	type m = map[string]interface{}
++	type clauses = []map[string]interface{}
++
++	// The non-UTC zone and the nanoseconds pin the date formatting: the offset
++	// is kept and fractions of a second are dropped.
++	ist := time.FixedZone("IST", 5*60*60+30*60)
++	from := time.Date(2026, time.January, 2, 3, 4, 5, 987654321, ist)
++	to := time.Date(2026, time.February, 3, 16, 17, 18, 123456789, time.UTC)
++	const (
++		fromText = "2026-01-02T03:04:05+05:30"
++		toText   = "2026-02-03T16:17:18Z"
++	)
++
++	textClause := m{"multi_match": m{
++		"query":     "blue widget",
++		"fields":    []string{"product_name", "customer_name", "notes"},
++		"fuzziness": "AUTO",
++	}}
++	statusClause := m{"term": m{"status": "shipped"}}
++	customerClause := m{"term": m{"customer_id": "cust-42"}}
++	amountClause := func(bounds m) m { return m{"range": m{"amount": bounds}} }
++	dateClause := func(bounds m) m { return m{"range": m{"created_at": bounds}} }
++
++	filterOnly := func(c ...map[string]interface{}) m {
++		return m{"bool": m{"filter": clauses(c)}}
++	}
++	matchAll := m{"match_all": m{}}
++
++	tests := []struct {
++		name string
++		req  SearchRequest
++		want m
++	}{
++		{
++			name: "empty request",
++			req:  SearchRequest{},
++			want: matchAll,
++		},
++		{
++			name: "paging and sorting do not affect the query",
++			req:  SearchRequest{Page: 3, PageSize: 50, SortBy: "amount", SortOrder: "asc"},
++			want: matchAll,
++		},
++		{
++			name: "full-text search",
++			req:  SearchRequest{Query: "blue widget"},
++			want: m{"bool": m{"must": clauses{textClause}}},
++		},
++		{
++			name: "status filter",
++			req:  SearchRequest{Status: "shipped"},
++			want: filterOnly(statusClause),
++		},
++		{
++			name: "customer filter",
++			req:  SearchRequest{CustomerID: "cust-42"},
++			want: filterOnly(customerClause),
++		},
++		{
++			name: "amount lower bound only",
++			req:  SearchRequest{MinAmount: 10.5},
++			want: filterOnly(amountClause(m{"gte": 10.5})),
++		},
++		{
++			name: "amount upper bound only",
++			req:  SearchRequest{MaxAmount: 99.75},
++			want: filterOnly(amountClause(m{"lte": 99.75})),
++		},
++		{
++			name: "amount both bounds",
++			req:  SearchRequest{MinAmount: 10.5, MaxAmount: 99.75},
++			want: filterOnly(amountClause(m{"gte": 10.5, "lte": 99.75})),
++		},
++		{
++			name: "negative amounts are ignored",
++			req:  SearchRequest{MinAmount: -1, MaxAmount: -1},
++			want: matchAll,
++		},
++		{
++			name: "date lower bound only",
++			req:  SearchRequest{From: from},
++			want: filterOnly(dateClause(m{"gte": fromText})),
++		},
++		{
++			name: "date upper bound only",
++			req:  SearchRequest{To: to},
++			want: filterOnly(dateClause(m{"lte": toText})),
++		},
++		{
++			name: "date both bounds",
++			req:  SearchRequest{From: from, To: to},
++			want: filterOnly(dateClause(m{"gte": fromText, "lte": toText})),
++		},
++		{
++			name: "all filters without text",
++			req: SearchRequest{
++				Status:     "shipped",
++				CustomerID: "cust-42",
++				MinAmount:  10.5,
++				MaxAmount:  99.75,
++				From:       from,
++				To:         to,
++			},
++			want: filterOnly(
++				statusClause,
++				customerClause,
++				amountClause(m{"gte": 10.5, "lte": 99.75}),
++				dateClause(m{"gte": fromText, "lte": toText}),
++			),
++		},
++		{
++			name: "text with one filter",
++			req:  SearchRequest{Query: "blue widget", Status: "shipped"},
++			want: m{"bool": m{
++				"must":   clauses{textClause},
++				"filter": clauses{statusClause},
++			}},
++		},
++		{
++			name: "text with all filters",
++			req: SearchRequest{
++				Query:      "blue widget",
++				Status:     "shipped",
++				CustomerID: "cust-42",
++				MinAmount:  10.5,
++				MaxAmount:  99.75,
++				From:       from,
++				To:         to,
++			},
++			want: m{"bool": m{
++				"must": clauses{textClause},
++				"filter": clauses{
++					statusClause,
++					customerClause,
++					amountClause(m{"gte": 10.5, "lte": 99.75}),
++					dateClause(m{"gte": fromText, "lte": toText}),
++				},
++			}},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got := (&orderRepository{}).buildQuery(tt.req)
++			// DeepEqual also rejects extra keys, such as an empty "must".
++			if !reflect.DeepEqual(got, tt.want) {
++				t.Errorf("buildQuery(%+v)\n got: %#v\nwant: %#v", tt.req, got, tt.want)
++			}
++		})
++	}
++}

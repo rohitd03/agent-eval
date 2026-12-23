@@ -1,0 +1,19 @@
+diff --git a/internal/consumer/debezium_handler.go b/internal/consumer/debezium_handler.go
+index 44b5ee9..98a3780 100644
+--- a/internal/consumer/debezium_handler.go
++++ b/internal/consumer/debezium_handler.go
+@@ -33,6 +33,14 @@ func NewDebeziumHandler(esRepo elasticsearch.OrderRepository, metrics *metrics.M
+ func (h *DebeziumHandler) HandleMessage(ctx context.Context, messageBytes []byte) error {
+ 	start := time.Now()
+ 
++	// A nil or empty value is a Debezium tombstone (emitted after a delete,
++	// keyed the same as the delete event). It carries no payload to index,
++	// so skip it as a successful no-op instead of failing to parse it.
++	if len(messageBytes) == 0 {
++		h.logger.Debug("skipping tombstone message with empty value")
++		return nil
++	}
++
+ 	// Parse flat Debezium event (schemas.enable=false — no "payload" wrapper)
+ 	var event model.DebeziumPayload
+ 	if err := json.Unmarshal(messageBytes, &event); err != nil {

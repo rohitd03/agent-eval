@@ -1,0 +1,19 @@
+{
+  "packages": ["./internal/elasticsearch/"],
+  "only_files": ["internal/elasticsearch/build_query_test.go"],
+  "mutants": [
+    {"name": "min amount exclusive", "file": "internal/elasticsearch/order_repository.go", "old": "rangeQuery[\"gte\"] = req.MinAmount", "new": "rangeQuery[\"gt\"] = req.MinAmount"},
+    {"name": "max amount exclusive", "file": "internal/elasticsearch/order_repository.go", "old": "rangeQuery[\"lte\"] = req.MaxAmount", "new": "rangeQuery[\"lt\"] = req.MaxAmount"},
+    {"name": "amount needs both bounds", "file": "internal/elasticsearch/order_repository.go", "old": "req.MinAmount > 0 || req.MaxAmount > 0", "new": "req.MinAmount > 0 && req.MaxAmount > 0"},
+    {"name": "dates need both bounds", "file": "internal/elasticsearch/order_repository.go", "old": "!req.From.IsZero() || !req.To.IsZero()", "new": "!req.From.IsZero() && !req.To.IsZero()"},
+    {"name": "from date loses its time", "file": "internal/elasticsearch/order_repository.go", "old": "req.From.Format(time.RFC3339)", "new": "req.From.Format(\"2006-01-02\")"},
+    {"name": "to date exclusive", "file": "internal/elasticsearch/order_repository.go", "old": "rangeQuery[\"lte\"] = req.To", "new": "rangeQuery[\"lt\"] = req.To"},
+    {"name": "wrong date field", "file": "internal/elasticsearch/order_repository.go", "old": "\"created_at\": rangeQuery", "new": "\"updated_at\": rangeQuery"},
+    {"name": "wrong status field", "file": "internal/elasticsearch/order_repository.go", "old": "\"status\": req.Status,", "new": "\"state\": req.Status,"},
+    {"name": "wrong customer field", "file": "internal/elasticsearch/order_repository.go", "old": "\"customer_id\": req.CustomerID,", "new": "\"customer\": req.CustomerID,"},
+    {"name": "search text optional", "file": "internal/elasticsearch/order_repository.go", "old": "boolQuery[\"must\"] = must", "new": "boolQuery[\"should\"] = must"},
+    {"name": "filters inverted", "file": "internal/elasticsearch/order_repository.go", "old": "boolQuery[\"filter\"] = filter", "new": "boolQuery[\"must_not\"] = filter"},
+    {"name": "no fuzzy matching", "file": "internal/elasticsearch/order_repository.go", "old": "\"fuzziness\": \"AUTO\"", "new": "\"fuzziness\": \"0\""},
+    {"name": "filters ignored without text", "file": "internal/elasticsearch/order_repository.go", "old": "len(must) == 0 && len(filter) == 0", "new": "len(must) == 0 || len(filter) == 0"}
+  ]
+}

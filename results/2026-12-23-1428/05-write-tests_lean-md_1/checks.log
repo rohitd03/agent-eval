@@ -1,0 +1,34 @@
+== build: ok=true
+
+== vet: ok=true
+
+== suite: ok=true
+?   	github.com/rohit/cdc-pipeline/internal/api	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/api/handler	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/api/middleware	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/config	[no test files]
+ok  	github.com/rohit/cdc-pipeline/internal/consumer	0.250s
+?   	github.com/rohit/cdc-pipeline/internal/db	[no test files]
+ok  	github.com/rohit/cdc-pipeline/internal/elasticsearch	0.920s
+?   	github.com/rohit/cdc-pipeline/internal/errors	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/metrics	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/model	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/service	[no test files]
+ok  	github.com/rohit/cdc-pipeline/tests/unit	0.274s
+
+== tests on original code: ok=true
+ok  	github.com/rohit/cdc-pipeline/internal/elasticsearch	1.198s
+
+== mutant min amount exclusive         killed=true
+== mutant max amount exclusive         killed=true
+== mutant amount needs both bounds     killed=true
+== mutant dates need both bounds       killed=true
+== mutant from date loses its time     killed=true
+== mutant to date exclusive            killed=true
+== mutant wrong date field             killed=true
+== mutant wrong status field           killed=true
+== mutant wrong customer field         killed=true
+== mutant search text optional         killed=true
+== mutant filters inverted             killed=true
+== mutant no fuzzy matching            killed=true
+== mutant filters ignored without text killed=true

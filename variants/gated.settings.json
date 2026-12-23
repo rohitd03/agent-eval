@@ -1,0 +1,11 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "go run .claude/hooks/gate.go", "timeout": 300 }
+        ]
+      }
+    ]
+  }
+}

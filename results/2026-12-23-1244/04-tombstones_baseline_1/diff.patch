@@ -1,0 +1,56 @@
+diff --git a/internal/consumer/debezium_handler.go b/internal/consumer/debezium_handler.go
+index 44b5ee9..8bb362d 100644
+--- a/internal/consumer/debezium_handler.go
++++ b/internal/consumer/debezium_handler.go
+@@ -33,6 +33,13 @@ func NewDebeziumHandler(esRepo elasticsearch.OrderRepository, metrics *metrics.M
+ func (h *DebeziumHandler) HandleMessage(ctx context.Context, messageBytes []byte) error {
+ 	start := time.Now()
+ 
++	// A tombstone (null value) follows each delete for log compaction; nothing to do.
++	// Only nil counts: a non-nil empty slice falls through and fails to parse.
++	if messageBytes == nil {
++		h.logger.Debug("skipping tombstone message")
++		return nil
++	}
++
+ 	// Parse flat Debezium event (schemas.enable=false — no "payload" wrapper)
+ 	var event model.DebeziumPayload
+ 	if err := json.Unmarshal(messageBytes, &event); err != nil {
+@@ -58,7 +65,7 @@ func (h *DebeziumHandler) HandleMessage(ctx context.Context, messageBytes []byte
+ 	switch op {
+ 	case "c", "r": // create or snapshot read
+ 		err = h.handleCreate(ctx, &event)
+-	case "": // tombstone / end-of-snapshot marker — skip if no payload
++	case "": // end-of-snapshot marker — skip if no payload
+ 		if event.After == nil {
+ 			h.logger.Debug("skipping empty-op event with no after payload",
+ 				zap.String("table", source.Table),
+diff --git a/tests/unit/debezium_tombstone_test.go b/tests/unit/debezium_tombstone_test.go
+new file mode 100644
+index 0000000..9712bcd
+--- /dev/null
++++ b/tests/unit/debezium_tombstone_test.go
+@@ -0,0 +1,23 @@
++package unit
++
++import (
++	"context"
++	"testing"
++
++	"github.com/rohit/cdc-pipeline/internal/consumer"
++	"github.com/rohit/cdc-pipeline/internal/metrics"
++	"github.com/stretchr/testify/assert"
++	"go.uber.org/zap"
++)
++
++func TestDebeziumHandler_HandleTombstone(t *testing.T) {
++	// No expectations are set, so any repository call fails the test.
++	mockRepo := new(MockOrderRepository)
++	handler := consumer.NewDebeziumHandler(mockRepo, metrics.NewMetrics(), zap.NewNop())
++
++	assert.NoError(t, handler.HandleMessage(context.Background(), nil))
++	assert.Error(t, handler.HandleMessage(context.Background(), []byte{}))
++	assert.Error(t, handler.HandleMessage(context.Background(), []byte("   ")))
++	mockRepo.AssertExpectations(t)
++	assert.Empty(t, mockRepo.Calls)
++}

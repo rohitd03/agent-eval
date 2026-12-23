@@ -1,0 +1,101 @@
+diff --git a/internal/consumer/kafka_consumer.go b/internal/consumer/kafka_consumer.go
+index 117697d..c3271d3 100644
+--- a/internal/consumer/kafka_consumer.go
++++ b/internal/consumer/kafka_consumer.go
+@@ -191,7 +191,14 @@ func (c *Consumer) processWithRetry(ctx context.Context, message []byte) error {
+ 				zap.Int("attempt", attempt),
+ 				zap.Duration("backoff", backoff),
+ 			)
+-			time.Sleep(backoff)
++			select {
++			case <-ctx.Done():
++			case <-time.After(backoff):
++			}
++			// Checked after the select: both cases can be ready at once
++			if ctxErr := ctx.Err(); ctxErr != nil {
++				return fmt.Errorf("retry interrupted: %w (last error: %v)", ctxErr, lastErr)
++			}
+ 		}
+ 
+ 		err := c.handler.HandleMessage(ctx, message)
+diff --git a/internal/consumer/kafka_consumer_test.go b/internal/consumer/kafka_consumer_test.go
+new file mode 100644
+index 0000000..a08df21
+--- /dev/null
++++ b/internal/consumer/kafka_consumer_test.go
+@@ -0,0 +1,75 @@
++package consumer
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/rohit/cdc-pipeline/internal/config"
++	"go.uber.org/zap"
++)
++
++type failingHandler struct {
++	calls  int
++	onCall func()
++}
++
++func (h *failingHandler) HandleMessage(context.Context, []byte) error {
++	h.calls++
++	if h.onCall != nil {
++		h.onCall()
++	}
++	return errors.New("boom")
++}
++
++func TestProcessWithRetryContextEndsDuringBackoff(t *testing.T) {
++	tests := []struct {
++		name string
++		ctx  func() (context.Context, context.CancelFunc, func())
++		want error
++	}{
++		{
++			name: "canceled",
++			ctx: func() (context.Context, context.CancelFunc, func()) {
++				ctx, cancel := context.WithCancel(context.Background())
++				return ctx, cancel, func() { time.AfterFunc(20*time.Millisecond, cancel) }
++			},
++			want: context.Canceled,
++		},
++		{
++			name: "deadline exceeded",
++			ctx: func() (context.Context, context.CancelFunc, func()) {
++				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
++				return ctx, cancel, nil
++			},
++			want: context.DeadlineExceeded,
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			ctx, cancel, onCall := tt.ctx()
++			defer cancel()
++			handler := &failingHandler{onCall: onCall}
++			c := &Consumer{
++				handler: handler,
++				logger:  zap.NewNop(),
++				config:  &config.KafkaConfig{MaxRetries: 3, RetryBaseMs: 2000},
++			}
++
++			start := time.Now()
++			err := c.processWithRetry(ctx, nil)
++
++			if elapsed := time.Since(start); elapsed > time.Second {
++				t.Errorf("returned after %v, want prompt return", elapsed)
++			}
++			if !errors.Is(err, tt.want) {
++				t.Errorf("error = %v, want %v", err, tt.want)
++			}
++			if handler.calls != 1 {
++				t.Errorf("handler calls = %d, want 1", handler.calls)
++			}
++		})
++	}
++}

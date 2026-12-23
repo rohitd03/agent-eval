@@ -1,0 +1,42 @@
+== build: ok=true
+
+== vet: ok=true
+
+== suite: ok=true
+?   	github.com/rohit/cdc-pipeline/internal/api	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/api/handler	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/api/middleware	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/config	[no test files]
+ok  	github.com/rohit/cdc-pipeline/internal/consumer	0.251s
+?   	github.com/rohit/cdc-pipeline/internal/db	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/elasticsearch	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/errors	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/metrics	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/model	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/service	[no test files]
+ok  	github.com/rohit/cdc-pipeline/tests/unit	0.258s
+
+== task: ok=true
+=== RUN   TestHiddenStatusCodes
+=== RUN   TestHiddenStatusCodes/no_rows/get
+=== RUN   TestHiddenStatusCodes/no_rows/update,_read_step
+=== RUN   TestHiddenStatusCodes/no_rows/update,_write_step
+=== RUN   TestHiddenStatusCodes/no_rows/delete
+=== RUN   TestHiddenStatusCodes/db_error/get
+=== RUN   TestHiddenStatusCodes/db_error/update,_read_step
+=== RUN   TestHiddenStatusCodes/db_error/update,_write_step
+=== RUN   TestHiddenStatusCodes/db_error/delete
+--- PASS: TestHiddenStatusCodes (0.01s)
+    --- PASS: TestHiddenStatusCodes/no_rows/get (0.01s)
+    --- PASS: TestHiddenStatusCodes/no_rows/update,_read_step (0.00s)
+    --- PASS: TestHiddenStatusCodes/no_rows/update,_write_step (0.00s)
+    --- PASS: TestHiddenStatusCodes/no_rows/delete (0.00s)
+    --- PASS: TestHiddenStatusCodes/db_error/get (0.00s)
+    --- PASS: TestHiddenStatusCodes/db_error/update,_read_step (0.00s)
+    --- PASS: TestHiddenStatusCodes/db_error/update,_write_step (0.00s)
+    --- PASS: TestHiddenStatusCodes/db_error/delete (0.00s)
+=== RUN   TestHiddenErrorChainKept
+--- PASS: TestHiddenErrorChainKept (0.00s)
+PASS
+ok  	github.com/rohit/cdc-pipeline/tests/hidden	0.288s
+

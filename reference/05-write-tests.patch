@@ -1,0 +1,53 @@
+diff --git a/internal/elasticsearch/build_query_test.go b/internal/elasticsearch/build_query_test.go
+new file mode 100644
+index 0000000..16b08f9
+--- /dev/null
++++ b/internal/elasticsearch/build_query_test.go
+@@ -0,0 +1,47 @@
++package elasticsearch
++
++import (
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++)
++
++type obj = map[string]interface{}
++
++func TestBuildQuery(t *testing.T) {
++	from := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
++	to := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
++	const fromS, toS = "2026-01-02T03:04:05Z", "2026-02-03T04:05:06Z"
++
++	text := obj{"multi_match": obj{
++		"query": "laptop", "fields": []string{"product_name", "customer_name", "notes"}, "fuzziness": "AUTO",
++	}}
++	filtered := func(f ...obj) obj { return obj{"bool": obj{"filter": f}} }
++	amount := func(r obj) obj { return obj{"range": obj{"amount": r}} }
++	created := func(r obj) obj { return obj{"range": obj{"created_at": r}} }
++
++	tests := map[string]struct {
++		req  SearchRequest
++		want obj
++	}{
++		"empty":        {SearchRequest{}, obj{"match_all": obj{}}},
++		"text":         {SearchRequest{Query: "laptop"}, obj{"bool": obj{"must": []obj{text}}}},
++		"status":       {SearchRequest{Status: "pending"}, filtered(obj{"term": obj{"status": "pending"}})},
++		"customer":     {SearchRequest{CustomerID: "c1"}, filtered(obj{"term": obj{"customer_id": "c1"}})},
++		"min amount":   {SearchRequest{MinAmount: 10}, filtered(amount(obj{"gte": 10.0}))},
++		"max amount":   {SearchRequest{MaxAmount: 20}, filtered(amount(obj{"lte": 20.0}))},
++		"amount range": {SearchRequest{MinAmount: 10, MaxAmount: 20}, filtered(amount(obj{"gte": 10.0, "lte": 20.0}))},
++		"from":         {SearchRequest{From: from}, filtered(created(obj{"gte": fromS}))},
++		"to":           {SearchRequest{To: to}, filtered(created(obj{"lte": toS}))},
++		"date range":   {SearchRequest{From: from, To: to}, filtered(created(obj{"gte": fromS, "lte": toS}))},
++		"text and status": {SearchRequest{Query: "laptop", Status: "pending"}, obj{"bool": obj{
++			"must": []obj{text}, "filter": []obj{{"term": obj{"status": "pending"}}},
++		}}},
++	}
++	for name, tt := range tests {
++		t.Run(name, func(t *testing.T) {
++			assert.Equal(t, tt.want, (&orderRepository{}).buildQuery(tt.req))
++		})
++	}
++}

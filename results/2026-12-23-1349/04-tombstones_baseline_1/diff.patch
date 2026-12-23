@@ -1,0 +1,65 @@
+diff --git a/internal/consumer/debezium_handler.go b/internal/consumer/debezium_handler.go
+index 44b5ee9..7b85751 100644
+--- a/internal/consumer/debezium_handler.go
++++ b/internal/consumer/debezium_handler.go
+@@ -31,6 +31,13 @@ func NewDebeziumHandler(esRepo elasticsearch.OrderRepository, metrics *metrics.M
+ 
+ // HandleMessage processes a Debezium event message
+ func (h *DebeziumHandler) HandleMessage(ctx context.Context, messageBytes []byte) error {
++	// Debezium follows a delete with a tombstone (same key, null value) for
++	// Kafka log compaction. There is nothing to apply.
++	if len(messageBytes) == 0 {
++		h.logger.Debug("skipping tombstone message")
++		return nil
++	}
++
+ 	start := time.Now()
+ 
+ 	// Parse flat Debezium event (schemas.enable=false — no "payload" wrapper)
+diff --git a/tests/unit/debezium_tombstone_test.go b/tests/unit/debezium_tombstone_test.go
+new file mode 100644
+index 0000000..1ceaf31
+--- /dev/null
++++ b/tests/unit/debezium_tombstone_test.go
+@@ -0,0 +1,41 @@
++package unit
++
++import (
++	"context"
++	"testing"
++
++	"github.com/rohit/cdc-pipeline/internal/consumer"
++	"github.com/rohit/cdc-pipeline/internal/metrics"
++	"github.com/stretchr/testify/assert"
++	"go.uber.org/zap"
++)
++
++func TestDebeziumHandler_HandleTombstone(t *testing.T) {
++	tests := []struct {
++		name        string
++		message     []byte
++		expectError bool
++	}{
++		{name: "nil value", message: nil},
++		{name: "empty value", message: []byte{}},
++		{name: "whitespace only", message: []byte(" \n"), expectError: true},
++		{name: "not JSON", message: []byte("garbage"), expectError: true},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			// No expectations set: any repository call fails the test.
++			mockRepo := new(MockOrderRepository)
++			handler := consumer.NewDebeziumHandler(mockRepo, metrics.NewMetrics(), zap.NewNop())
++
++			err := handler.HandleMessage(context.Background(), tt.message)
++
++			if tt.expectError {
++				assert.Error(t, err)
++			} else {
++				assert.NoError(t, err)
++			}
++			assert.Empty(t, mockRepo.Calls)
++		})
++	}
++}

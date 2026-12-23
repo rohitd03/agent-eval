@@ -1,0 +1,30 @@
+== build: ok=true
+
+== vet: ok=true
+
+== suite: ok=true
+?   	github.com/rohit/cdc-pipeline/internal/api	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/api/handler	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/api/middleware	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/config	[no test files]
+ok  	github.com/rohit/cdc-pipeline/internal/consumer	0.334s
+?   	github.com/rohit/cdc-pipeline/internal/db	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/elasticsearch	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/errors	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/metrics	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/model	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/service	[no test files]
+ok  	github.com/rohit/cdc-pipeline/tests/unit	0.228s
+
+== task: ok=true
+=== RUN   TestHiddenBackoffStopsWhenContextEnds
+=== RUN   TestHiddenBackoffStopsWhenContextEnds/cancel
+=== RUN   TestHiddenBackoffStopsWhenContextEnds/deadline
+--- PASS: TestHiddenBackoffStopsWhenContextEnds (0.10s)
+    --- PASS: TestHiddenBackoffStopsWhenContextEnds/cancel (0.05s)
+    --- PASS: TestHiddenBackoffStopsWhenContextEnds/deadline (0.05s)
+=== RUN   TestHiddenRetryBehaviourUnchanged
+--- PASS: TestHiddenRetryBehaviourUnchanged (0.15s)
+PASS
+ok  	github.com/rohit/cdc-pipeline/internal/consumer	0.509s
+

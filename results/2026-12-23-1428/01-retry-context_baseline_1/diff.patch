@@ -1,0 +1,19 @@
+diff --git a/internal/consumer/kafka_consumer.go b/internal/consumer/kafka_consumer.go
+index 117697d..73c4245 100644
+--- a/internal/consumer/kafka_consumer.go
++++ b/internal/consumer/kafka_consumer.go
+@@ -191,7 +191,13 @@ func (c *Consumer) processWithRetry(ctx context.Context, message []byte) error {
+ 				zap.Int("attempt", attempt),
+ 				zap.Duration("backoff", backoff),
+ 			)
+-			time.Sleep(backoff)
++			timer := time.NewTimer(backoff)
++			select {
++			case <-ctx.Done():
++				timer.Stop()
++				return fmt.Errorf("retry backoff interrupted: %w", ctx.Err())
++			case <-timer.C:
++			}
+ 		}
+ 
+ 		err := c.handler.HandleMessage(ctx, message)

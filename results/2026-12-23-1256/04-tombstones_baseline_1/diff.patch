@@ -1,0 +1,74 @@
+diff --git a/internal/consumer/debezium_handler.go b/internal/consumer/debezium_handler.go
+index 44b5ee9..0394e22 100644
+--- a/internal/consumer/debezium_handler.go
++++ b/internal/consumer/debezium_handler.go
+@@ -33,6 +33,13 @@ func NewDebeziumHandler(esRepo elasticsearch.OrderRepository, metrics *metrics.M
+ func (h *DebeziumHandler) HandleMessage(ctx context.Context, messageBytes []byte) error {
+ 	start := time.Now()
+ 
++	// Debezium follows a delete with a tombstone (same key, null value) for Kafka
++	// log compaction. The delete itself was handled by the preceding "d" event.
++	if len(messageBytes) == 0 {
++		h.logger.Debug("skipping tombstone message")
++		return nil
++	}
++
+ 	// Parse flat Debezium event (schemas.enable=false — no "payload" wrapper)
+ 	var event model.DebeziumPayload
+ 	if err := json.Unmarshal(messageBytes, &event); err != nil {
+@@ -58,7 +65,7 @@ func (h *DebeziumHandler) HandleMessage(ctx context.Context, messageBytes []byte
+ 	switch op {
+ 	case "c", "r": // create or snapshot read
+ 		err = h.handleCreate(ctx, &event)
+-	case "": // tombstone / end-of-snapshot marker — skip if no payload
++	case "": // end-of-snapshot marker — skip if no payload
+ 		if event.After == nil {
+ 			h.logger.Debug("skipping empty-op event with no after payload",
+ 				zap.String("table", source.Table),
+diff --git a/tests/unit/debezium_tombstone_test.go b/tests/unit/debezium_tombstone_test.go
+new file mode 100644
+index 0000000..e9b64ff
+--- /dev/null
++++ b/tests/unit/debezium_tombstone_test.go
+@@ -0,0 +1,41 @@
++package unit
++
++import (
++	"context"
++	"testing"
++
++	"github.com/rohit/cdc-pipeline/internal/consumer"
++	"github.com/rohit/cdc-pipeline/internal/metrics"
++	"github.com/stretchr/testify/assert"
++	"go.uber.org/zap"
++)
++
++func TestDebeziumHandler_HandleTombstone(t *testing.T) {
++	tests := []struct {
++		name        string
++		message     []byte
++		expectError bool
++	}{
++		{name: "nil value", message: nil},
++		{name: "empty value", message: []byte{}},
++		{name: "whitespace only is not a tombstone", message: []byte(" "), expectError: true},
++		{name: "non-JSON text", message: []byte("not json"), expectError: true},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			// No expectations set: any repository call panics the test.
++			mockRepo := new(MockOrderRepository)
++			handler := consumer.NewDebeziumHandler(mockRepo, metrics.NewMetrics(), zap.NewNop())
++
++			err := handler.HandleMessage(context.Background(), tt.message)
++
++			if tt.expectError {
++				assert.Error(t, err)
++			} else {
++				assert.NoError(t, err)
++			}
++			assert.Empty(t, mockRepo.Calls)
++		})
++	}
++}

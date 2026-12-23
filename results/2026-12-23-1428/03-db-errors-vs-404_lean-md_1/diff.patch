@@ -1,0 +1,235 @@
+diff --git a/internal/db/postgres.go b/internal/db/postgres.go
+index 3fd8fe0..91e57a0 100644
+--- a/internal/db/postgres.go
++++ b/internal/db/postgres.go
+@@ -3,6 +3,7 @@ package db
+ import (
+ 	"context"
+ 	"embed"
++	"errors"
+ 	"fmt"
+ 	"sort"
+ 	"strings"
+@@ -11,6 +12,7 @@ import (
+ 	"github.com/jackc/pgx/v5"
+ 	"github.com/jackc/pgx/v5/pgxpool"
+ 	"github.com/rohit/cdc-pipeline/internal/config"
++	appErrors "github.com/rohit/cdc-pipeline/internal/errors"
+ 	"github.com/rohit/cdc-pipeline/internal/model"
+ 	"go.uber.org/zap"
+ )
+@@ -197,8 +199,8 @@ func (db *DB) UpdateOrderStatus(ctx context.Context, id string, status model.Ord
+ 	)
+ 
+ 	if err != nil {
+-		if err == pgx.ErrNoRows {
+-			return nil, fmt.Errorf("postgres: %w", fmt.Errorf("order with id %s not found", id))
++		if errors.Is(err, pgx.ErrNoRows) {
++			return nil, fmt.Errorf("postgres: order with id %s: %w", id, appErrors.ErrOrderNotFound)
+ 		}
+ 		return nil, fmt.Errorf("postgres: failed to update order status: %w", err)
+ 	}
+@@ -235,8 +237,8 @@ func (db *DB) GetOrderByID(ctx context.Context, id string) (*model.Order, error)
+ 	)
+ 
+ 	if err != nil {
+-		if err == pgx.ErrNoRows {
+-			return nil, fmt.Errorf("postgres: %w", fmt.Errorf("order with id %s not found", id))
++		if errors.Is(err, pgx.ErrNoRows) {
++			return nil, fmt.Errorf("postgres: order with id %s: %w", id, appErrors.ErrOrderNotFound)
+ 		}
+ 		return nil, fmt.Errorf("postgres: failed to get order: %w", err)
+ 	}
+@@ -303,7 +305,7 @@ func (db *DB) DeleteOrder(ctx context.Context, id string) error {
+ 	}
+ 
+ 	if result.RowsAffected() == 0 {
+-		return fmt.Errorf("postgres: %w", fmt.Errorf("order with id %s not found", id))
++		return fmt.Errorf("postgres: order with id %s: %w", id, appErrors.ErrOrderNotFound)
+ 	}
+ 
+ 	return nil
+diff --git a/internal/service/order_service.go b/internal/service/order_service.go
+index c626cce..6aa5f2b 100644
+--- a/internal/service/order_service.go
++++ b/internal/service/order_service.go
+@@ -105,7 +105,7 @@ func (s *orderService) UpdateOrderStatus(ctx context.Context, id string, newStat
+ 			zap.Error(err),
+ 			zap.String("order_id", id),
+ 		)
+-		return nil, fmt.Errorf("service: %w", appErrors.ErrOrderNotFound)
++		return nil, fmt.Errorf("service: %w", err)
+ 	}
+ 
+ 	// Validate status transition
+@@ -146,7 +146,7 @@ func (s *orderService) GetOrderByID(ctx context.Context, id string) (*model.Orde
+ 			zap.Error(err),
+ 			zap.String("order_id", id),
+ 		)
+-		return nil, fmt.Errorf("service: %w", appErrors.ErrOrderNotFound)
++		return nil, fmt.Errorf("service: %w", err)
+ 	}
+ 
+ 	return order, nil
+@@ -186,7 +186,7 @@ func (s *orderService) DeleteOrder(ctx context.Context, id string) error {
+ 			zap.Error(err),
+ 			zap.String("order_id", id),
+ 		)
+-		return fmt.Errorf("service: %w", appErrors.ErrOrderNotFound)
++		return fmt.Errorf("service: %w", err)
+ 	}
+ 
+ 	s.metrics.OrdersDeletedTotal.Inc()
+diff --git a/tests/unit/order_db_error_test.go b/tests/unit/order_db_error_test.go
+new file mode 100644
+index 0000000..ebbef10
+--- /dev/null
++++ b/tests/unit/order_db_error_test.go
+@@ -0,0 +1,147 @@
++package unit
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/rohit/cdc-pipeline/internal/api/handler"
++	appErrors "github.com/rohit/cdc-pipeline/internal/errors"
++	"github.com/rohit/cdc-pipeline/internal/metrics"
++	"github.com/rohit/cdc-pipeline/internal/model"
++	"github.com/rohit/cdc-pipeline/internal/service"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/mock"
++	"go.uber.org/zap"
++)
++
++// outageError stands in for a driver-level failure such as a refused connection.
++type outageError struct{ msg string }
++
++func (e *outageError) Error() string { return e.msg }
++
++// A database outage must never be reported as "order not found".
++func TestOrderService_DBOutageIsNotNotFound(t *testing.T) {
++	dbErr := fmt.Errorf("postgres: failed to get order: %w", &outageError{msg: "connection refused"})
++
++	tests := []struct {
++		name  string
++		call  func(svc service.OrderService) error
++		setup func(*MockDB)
++	}{
++		{
++			name: "get by id",
++			call: func(svc service.OrderService) error {
++				_, err := svc.GetOrderByID(context.Background(), "order-1")
++				return err
++			},
++			setup: func(m *MockDB) {
++				m.On("GetOrderByID", mock.Anything, "order-1").Return(nil, dbErr)
++			},
++		},
++		{
++			name: "update status lookup",
++			call: func(svc service.OrderService) error {
++				_, err := svc.UpdateOrderStatus(context.Background(), "order-1", model.StatusConfirmed)
++				return err
++			},
++			setup: func(m *MockDB) {
++				m.On("GetOrderByID", mock.Anything, "order-1").Return(nil, dbErr)
++			},
++		},
++		{
++			name: "update status write",
++			call: func(svc service.OrderService) error {
++				_, err := svc.UpdateOrderStatus(context.Background(), "order-1", model.StatusConfirmed)
++				return err
++			},
++			setup: func(m *MockDB) {
++				m.On("GetOrderByID", mock.Anything, "order-1").
++					Return(&model.Order{ID: "order-1", Status: model.StatusPending}, nil)
++				m.On("UpdateOrderStatus", mock.Anything, "order-1", model.StatusConfirmed).Return(nil, dbErr)
++			},
++		},
++		{
++			name: "delete",
++			call: func(svc service.OrderService) error {
++				return svc.DeleteOrder(context.Background(), "order-1")
++			},
++			setup: func(m *MockDB) {
++				m.On("DeleteOrder", mock.Anything, "order-1").Return(dbErr)
++			},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			mockDB := new(MockDB)
++			tt.setup(mockDB)
++
++			logger, _ := zap.NewDevelopment()
++			svc := service.NewOrderService(mockDB, metrics.NewMetrics(), logger)
++
++			err := tt.call(svc)
++
++			assert.Error(t, err)
++			assert.NotErrorIs(t, err, appErrors.ErrOrderNotFound)
++			assert.ErrorIs(t, err, dbErr)
++			var outage *outageError
++			assert.True(t, errors.As(err, &outage), "original driver error must be reachable via errors.As")
++		})
++	}
++}
++
++// Handlers must answer 500 for a database failure and 404 only for a real miss.
++func TestOrderHandler_DBOutageReturns500(t *testing.T) {
++	dbErr := fmt.Errorf("service: %w", fmt.Errorf("postgres: failed to get order: %w", &outageError{msg: "connection refused"}))
++
++	const id = "order-1"
++
++	t.Run("get", func(t *testing.T) {
++		mockService := new(MockOrderService)
++		mockService.On("GetOrderByID", mock.Anything, id).Return(nil, dbErr)
++		h := handler.NewOrderHandler(mockService, new(MockOrderRepository), zap.NewNop())
++
++		w := serveWithID(http.MethodGet, id, func(w http.ResponseWriter, r *http.Request) { h.GetOrderByID(w, r) })
++		assert.Equal(t, http.StatusInternalServerError, w.Code)
++	})
++
++	t.Run("update status", func(t *testing.T) {
++		mockService := new(MockOrderService)
++		mockService.On("UpdateOrderStatus", mock.Anything, id, model.StatusConfirmed).Return(nil, dbErr)
++		h := handler.NewOrderHandler(mockService, new(MockOrderRepository), zap.NewNop())
++
++		w := serveWithIDAndBody(http.MethodPut, id, `{"status":"confirmed"}`,
++			func(w http.ResponseWriter, r *http.Request) { h.UpdateOrderStatus(w, r) })
++		assert.Equal(t, http.StatusInternalServerError, w.Code)
++	})
++
++	t.Run("delete", func(t *testing.T) {
++		mockService := new(MockOrderService)
++		mockService.On("DeleteOrder", mock.Anything, id).Return(dbErr)
++		h := handler.NewOrderHandler(mockService, new(MockOrderRepository), zap.NewNop())
++
++		w := serveWithID(http.MethodDelete, id, func(w http.ResponseWriter, r *http.Request) { h.DeleteOrder(w, r) })
++		assert.Equal(t, http.StatusInternalServerError, w.Code)
++	})
++}
++
++func serveWithID(method, id string, fn http.HandlerFunc) *httptest.ResponseRecorder {
++	return serveWithIDAndBody(method, id, "", fn)
++}
++
++func serveWithIDAndBody(method, id, body string, fn http.HandlerFunc) *httptest.ResponseRecorder {
++	req := httptest.NewRequest(method, "/api/v1/orders/"+id, strings.NewReader(body))
++	rctx := chi.NewRouteContext()
++	rctx.URLParams.Add("id", id)
++	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
++
++	w := httptest.NewRecorder()
++	fn(w, req)
++	return w
++}

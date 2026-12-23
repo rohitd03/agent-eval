@@ -1,0 +1,166 @@
+diff --git a/internal/elasticsearch/build_query_test.go b/internal/elasticsearch/build_query_test.go
+new file mode 100644
+index 0000000..449380f
+--- /dev/null
++++ b/internal/elasticsearch/build_query_test.go
+@@ -0,0 +1,160 @@
++package elasticsearch
++
++import (
++	"reflect"
++	"testing"
++	"time"
++)
++
++func TestBuildQuery(t *testing.T) {
++	type m = map[string]interface{}
++	type clauses = []map[string]interface{}
++
++	// A non-UTC offset and non-zero nanoseconds pin the date format: the
++	// offset must be kept and the fraction dropped.
++	zone := time.FixedZone("IST", 5*60*60+30*60)
++	from := time.Date(2026, time.January, 2, 3, 4, 5, 123456789, zone)
++	to := time.Date(2026, time.February, 3, 4, 5, 6, 987654321, zone)
++	const fromText = "2026-01-02T03:04:05+05:30"
++	const toText = "2026-02-03T04:05:06+05:30"
++
++	matchAll := m{"match_all": m{}}
++	textClause := m{"multi_match": m{
++		"query":     "blue widget",
++		"fields":    []string{"product_name", "customer_name", "notes"},
++		"fuzziness": "AUTO",
++	}}
++	statusClause := m{"term": m{"status": "shipped"}}
++	customerClause := m{"term": m{"customer_id": "cust-42"}}
++	amount := func(bounds m) m { return m{"range": m{"amount": bounds}} }
++	createdAt := func(bounds m) m { return m{"range": m{"created_at": bounds}} }
++	filtered := func(filter ...map[string]interface{}) m {
++		return m{"bool": m{"filter": clauses(filter)}}
++	}
++
++	tests := []struct {
++		name string
++		req  SearchRequest
++		want m
++	}{
++		{
++			name: "empty request",
++			req:  SearchRequest{},
++			want: matchAll,
++		},
++		{
++			name: "paging and sorting do not affect the query",
++			req:  SearchRequest{Page: 3, PageSize: 50, SortBy: "amount", SortOrder: "asc"},
++			want: matchAll,
++		},
++		{
++			name: "full-text search",
++			req:  SearchRequest{Query: "blue widget"},
++			want: m{"bool": m{"must": clauses{textClause}}},
++		},
++		{
++			name: "status",
++			req:  SearchRequest{Status: "shipped"},
++			want: filtered(statusClause),
++		},
++		{
++			name: "customer",
++			req:  SearchRequest{CustomerID: "cust-42"},
++			want: filtered(customerClause),
++		},
++		{
++			name: "minimum amount only",
++			req:  SearchRequest{MinAmount: 0.5},
++			want: filtered(amount(m{"gte": 0.5})),
++		},
++		{
++			name: "maximum amount only",
++			req:  SearchRequest{MaxAmount: 0.75},
++			want: filtered(amount(m{"lte": 0.75})),
++		},
++		{
++			name: "both amounts",
++			req:  SearchRequest{MinAmount: 10, MaxAmount: 250.5},
++			want: filtered(amount(m{"gte": 10.0, "lte": 250.5})),
++		},
++		{
++			name: "negative amounts are ignored",
++			req:  SearchRequest{MinAmount: -1, MaxAmount: -1},
++			want: matchAll,
++		},
++		{
++			name: "negative minimum is left out of the range",
++			req:  SearchRequest{MinAmount: -1, MaxAmount: 100},
++			want: filtered(amount(m{"lte": 100.0})),
++		},
++		{
++			name: "negative maximum is left out of the range",
++			req:  SearchRequest{MinAmount: 100, MaxAmount: -1},
++			want: filtered(amount(m{"gte": 100.0})),
++		},
++		{
++			name: "from date only",
++			req:  SearchRequest{From: from},
++			want: filtered(createdAt(m{"gte": fromText})),
++		},
++		{
++			name: "to date only",
++			req:  SearchRequest{To: to},
++			want: filtered(createdAt(m{"lte": toText})),
++		},
++		{
++			name: "both dates",
++			req:  SearchRequest{From: from, To: to},
++			want: filtered(createdAt(m{"gte": fromText, "lte": toText})),
++		},
++		{
++			name: "all filters without text",
++			req: SearchRequest{
++				Status:     "shipped",
++				CustomerID: "cust-42",
++				MinAmount:  10,
++				MaxAmount:  250.5,
++				From:       from,
++				To:         to,
++			},
++			want: filtered(
++				statusClause,
++				customerClause,
++				amount(m{"gte": 10.0, "lte": 250.5}),
++				createdAt(m{"gte": fromText, "lte": toText}),
++			),
++		},
++		{
++			name: "text and all filters",
++			req: SearchRequest{
++				Query:      "blue widget",
++				Status:     "shipped",
++				CustomerID: "cust-42",
++				MinAmount:  10,
++				MaxAmount:  250.5,
++				From:       from,
++				To:         to,
++			},
++			want: m{"bool": m{
++				"must": clauses{textClause},
++				"filter": clauses{
++					statusClause,
++					customerClause,
++					amount(m{"gte": 10.0, "lte": 250.5}),
++					createdAt(m{"gte": fromText, "lte": toText}),
++				},
++			}},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got := (&orderRepository{}).buildQuery(tt.req)
++			// DeepEqual also checks value types and clause order, and fails
++			// on any extra key, including an empty "must" or "filter".
++			if !reflect.DeepEqual(got, tt.want) {
++				t.Errorf("buildQuery(%+v)\n got: %#v\nwant: %#v", tt.req, got, tt.want)
++			}
++		})
++	}
++}

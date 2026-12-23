@@ -1,0 +1,5 @@
+{
+  "repo": "https://github.com/rohitd03/cdc-pipeline.git",
+  "commit": "a7042ea",
+  "suite": ["./internal/...", "./tests/unit/..."]
+}

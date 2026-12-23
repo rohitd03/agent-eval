@@ -1,0 +1,208 @@
+diff --git a/internal/elasticsearch/build_query_test.go b/internal/elasticsearch/build_query_test.go
+new file mode 100644
+index 0000000..3a9f806
+--- /dev/null
++++ b/internal/elasticsearch/build_query_test.go
+@@ -0,0 +1,202 @@
++package elasticsearch
++
++import (
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func TestBuildQuery(t *testing.T) {
++	// A non-UTC zone and non-zero nanoseconds pin down the date format: the
++	// offset is kept and fractions of a second are dropped.
++	ist := time.FixedZone("IST", 5*60*60+30*60)
++	from := time.Date(2026, time.January, 2, 3, 4, 5, 123456789, ist)
++	to := time.Date(2026, time.February, 3, 16, 17, 18, 987654321, time.UTC)
++
++	const (
++		fromText = "2026-01-02T03:04:05+05:30"
++		toText   = "2026-02-03T16:17:18Z"
++	)
++
++	// The helpers below build the expected output. Keys and values are written
++	// out here independently of the production code.
++	type m = map[string]interface{}
++	type clauses = []map[string]interface{}
++
++	matchAll := m{"match_all": m{}}
++	textClause := func(q string) m {
++		return m{"multi_match": m{
++			"query":     q,
++			"fields":    []string{"product_name", "customer_name", "notes"},
++			"fuzziness": "AUTO",
++		}}
++	}
++	statusClause := func(status string) m {
++		return m{"term": m{"status": status}}
++	}
++	customerClause := func(id string) m {
++		return m{"term": m{"customer_id": id}}
++	}
++	amountClause := func(bounds m) m {
++		return m{"range": m{"amount": bounds}}
++	}
++	dateClause := func(bounds m) m {
++		return m{"range": m{"created_at": bounds}}
++	}
++	// filtered is a bool query with filter clauses only, so no "must" key.
++	filtered := func(filter ...m) m {
++		return m{"bool": m{"filter": clauses(filter)}}
++	}
++
++	tests := []struct {
++		name string
++		req  SearchRequest
++		want m
++	}{
++		{
++			name: "empty request",
++			req:  SearchRequest{},
++			want: matchAll,
++		},
++		{
++			name: "pagination and sorting do not affect the query",
++			req:  SearchRequest{Page: 3, PageSize: 50, SortBy: "amount", SortOrder: "asc"},
++			want: matchAll,
++		},
++
++		// Full-text search
++		{
++			name: "full-text search only",
++			req:  SearchRequest{Query: "wireless mouse"},
++			want: m{"bool": m{"must": clauses{textClause("wireless mouse")}}},
++		},
++
++		// Term filters
++		{
++			name: "status only",
++			req:  SearchRequest{Status: "shipped"},
++			want: filtered(statusClause("shipped")),
++		},
++		{
++			name: "customer only",
++			req:  SearchRequest{CustomerID: "cust-42"},
++			want: filtered(customerClause("cust-42")),
++		},
++		{
++			name: "status and customer",
++			req:  SearchRequest{Status: "shipped", CustomerID: "cust-42"},
++			want: filtered(statusClause("shipped"), customerClause("cust-42")),
++		},
++
++		// Amount range
++		{
++			name: "minimum amount only",
++			req:  SearchRequest{MinAmount: 10.5},
++			want: filtered(amountClause(m{"gte": 10.5})),
++		},
++		{
++			name: "maximum amount only",
++			req:  SearchRequest{MaxAmount: 99.95},
++			want: filtered(amountClause(m{"lte": 99.95})),
++		},
++		{
++			name: "both amounts",
++			req:  SearchRequest{MinAmount: 10.5, MaxAmount: 99.95},
++			want: filtered(amountClause(m{"gte": 10.5, "lte": 99.95})),
++		},
++		{
++			name: "small positive minimum amount is applied",
++			req:  SearchRequest{MinAmount: 0.01},
++			want: filtered(amountClause(m{"gte": 0.01})),
++		},
++		{
++			name: "small positive maximum amount is applied",
++			req:  SearchRequest{MaxAmount: 0.01},
++			want: filtered(amountClause(m{"lte": 0.01})),
++		},
++		{
++			name: "negative amounts are ignored",
++			req:  SearchRequest{MinAmount: -1, MaxAmount: -1},
++			want: matchAll,
++		},
++		{
++			name: "negative minimum is left out of a maximum range",
++			req:  SearchRequest{MinAmount: -1, MaxAmount: 50},
++			want: filtered(amountClause(m{"lte": 50.0})),
++		},
++		{
++			name: "negative maximum is left out of a minimum range",
++			req:  SearchRequest{MinAmount: 50, MaxAmount: -1},
++			want: filtered(amountClause(m{"gte": 50.0})),
++		},
++
++		// Date range
++		{
++			name: "from date only",
++			req:  SearchRequest{From: from},
++			want: filtered(dateClause(m{"gte": fromText})),
++		},
++		{
++			name: "to date only",
++			req:  SearchRequest{To: to},
++			want: filtered(dateClause(m{"lte": toText})),
++		},
++		{
++			name: "both dates",
++			req:  SearchRequest{From: from, To: to},
++			want: filtered(dateClause(m{"gte": fromText, "lte": toText})),
++		},
++
++		// Combinations
++		{
++			name: "full-text search with a filter",
++			req:  SearchRequest{Query: "keyboard", Status: "pending"},
++			want: m{"bool": m{
++				"must":   clauses{textClause("keyboard")},
++				"filter": clauses{statusClause("pending")},
++			}},
++		},
++		{
++			name: "amount and date ranges",
++			req:  SearchRequest{MinAmount: 10, MaxAmount: 20, From: from, To: to},
++			want: filtered(
++				amountClause(m{"gte": 10.0, "lte": 20.0}),
++				dateClause(m{"gte": fromText, "lte": toText}),
++			),
++		},
++		{
++			name: "every criterion",
++			req: SearchRequest{
++				Query:      "monitor",
++				Status:     "delivered",
++				CustomerID: "cust-7",
++				MinAmount:  100,
++				MaxAmount:  500,
++				From:       from,
++				To:         to,
++				Page:       2,
++				PageSize:   10,
++				SortBy:     "amount",
++				SortOrder:  "asc",
++			},
++			want: m{"bool": m{
++				"must": clauses{textClause("monitor")},
++				"filter": clauses{
++					statusClause("delivered"),
++					customerClause("cust-7"),
++					amountClause(m{"gte": 100.0, "lte": 500.0}),
++					dateClause(m{"gte": fromText, "lte": toText}),
++				},
++			}},
++		},
++	}
++
++	repo := &orderRepository{}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			assert.Equal(t, tt.want, repo.buildQuery(tt.req))
++		})
++	}
++}

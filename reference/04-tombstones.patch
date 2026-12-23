@@ -1,0 +1,17 @@
+diff --git a/internal/consumer/debezium_handler.go b/internal/consumer/debezium_handler.go
+index 44b5ee9..9d174ea 100644
+--- a/internal/consumer/debezium_handler.go
++++ b/internal/consumer/debezium_handler.go
+@@ -31,6 +31,12 @@ func NewDebeziumHandler(esRepo elasticsearch.OrderRepository, metrics *metrics.M
+ 
+ // HandleMessage processes a Debezium event message
+ func (h *DebeziumHandler) HandleMessage(ctx context.Context, messageBytes []byte) error {
++	// Tombstone: a null value that follows every delete. Nothing to apply.
++	if len(messageBytes) == 0 {
++		h.logger.Debug("skipping tombstone")
++		return nil
++	}
++
+ 	start := time.Now()
+ 
+ 	// Parse flat Debezium event (schemas.enable=false — no "payload" wrapper)

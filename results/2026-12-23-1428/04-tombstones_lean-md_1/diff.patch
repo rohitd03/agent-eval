@@ -1,0 +1,67 @@
+diff --git a/internal/consumer/debezium_handler.go b/internal/consumer/debezium_handler.go
+index 44b5ee9..02e3892 100644
+--- a/internal/consumer/debezium_handler.go
++++ b/internal/consumer/debezium_handler.go
+@@ -33,6 +33,13 @@ func NewDebeziumHandler(esRepo elasticsearch.OrderRepository, metrics *metrics.M
+ func (h *DebeziumHandler) HandleMessage(ctx context.Context, messageBytes []byte) error {
+ 	start := time.Now()
+ 
++	// Debezium emits a tombstone (null value) after a delete. Kafka delivers it
++	// as a nil or empty value; there is nothing to index, so skip it.
++	if len(messageBytes) == 0 {
++		h.logger.Debug("skipping tombstone event with empty value")
++		return nil
++	}
++
+ 	// Parse flat Debezium event (schemas.enable=false — no "payload" wrapper)
+ 	var event model.DebeziumPayload
+ 	if err := json.Unmarshal(messageBytes, &event); err != nil {
+diff --git a/tests/unit/debezium_tombstone_test.go b/tests/unit/debezium_tombstone_test.go
+new file mode 100644
+index 0000000..64bac5d
+--- /dev/null
++++ b/tests/unit/debezium_tombstone_test.go
+@@ -0,0 +1,43 @@
++package unit
++
++import (
++	"context"
++	"testing"
++
++	"github.com/rohit/cdc-pipeline/internal/consumer"
++	"github.com/rohit/cdc-pipeline/internal/metrics"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/mock"
++	"go.uber.org/zap"
++)
++
++// Debezium emits a tombstone (null value) after a delete. The consumer passes
++// the nil/empty value to HandleMessage, which must treat it as a no-op.
++func TestDebeziumHandler_TombstoneIsNoOp(t *testing.T) {
++	tests := []struct {
++		name  string
++		value []byte
++	}{
++		{name: "nil value", value: nil},
++		{name: "empty value", value: []byte{}},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			// No expectations are set: any Elasticsearch call would fail the test.
++			mockRepo := new(MockOrderRepository)
++
++			logger, _ := zap.NewDevelopment()
++			metricsRegistry := metrics.NewMetrics()
++
++			handler := consumer.NewDebeziumHandler(mockRepo, metricsRegistry, logger)
++
++			err := handler.HandleMessage(context.Background(), tt.value)
++
++			assert.NoError(t, err)
++			mockRepo.AssertNotCalled(t, "DeleteOrder", mock.Anything, mock.Anything)
++			mockRepo.AssertNotCalled(t, "IndexOrder", mock.Anything, mock.Anything)
++			mockRepo.AssertNotCalled(t, "UpdateOrder", mock.Anything, mock.Anything)
++		})
++	}
++}

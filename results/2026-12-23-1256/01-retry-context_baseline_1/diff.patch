@@ -1,0 +1,112 @@
+diff --git a/internal/consumer/kafka_consumer.go b/internal/consumer/kafka_consumer.go
+index 117697d..8e954bf 100644
+--- a/internal/consumer/kafka_consumer.go
++++ b/internal/consumer/kafka_consumer.go
+@@ -191,7 +191,16 @@ func (c *Consumer) processWithRetry(ctx context.Context, message []byte) error {
+ 				zap.Int("attempt", attempt),
+ 				zap.Duration("backoff", backoff),
+ 			)
+-			time.Sleep(backoff)
++			timer := time.NewTimer(backoff)
++			select {
++			case <-ctx.Done():
++				timer.Stop()
++			case <-timer.C:
++			}
++			// Checked after the select: both cases can be ready at once.
++			if ctxErr := ctx.Err(); ctxErr != nil {
++				return fmt.Errorf("retry aborted: %w (last error: %w)", ctxErr, lastErr)
++			}
+ 		}
+ 
+ 		err := c.handler.HandleMessage(ctx, message)
+diff --git a/internal/consumer/kafka_consumer_test.go b/internal/consumer/kafka_consumer_test.go
+new file mode 100644
+index 0000000..c3d6bdc
+--- /dev/null
++++ b/internal/consumer/kafka_consumer_test.go
+@@ -0,0 +1,84 @@
++package consumer
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/rohit/cdc-pipeline/internal/config"
++	"github.com/stretchr/testify/assert"
++	"go.uber.org/zap"
++)
++
++type handlerFunc func(ctx context.Context, message []byte) error
++
++func (f handlerFunc) HandleMessage(ctx context.Context, message []byte) error {
++	return f(ctx, message)
++}
++
++func newRetryConsumer(maxRetries, baseMs int, h MessageHandler) *Consumer {
++	return &Consumer{
++		handler: h,
++		logger:  zap.NewNop(),
++		config:  &config.KafkaConfig{MaxRetries: maxRetries, RetryBaseMs: baseMs},
++	}
++}
++
++func TestProcessWithRetry_ContextEndsDuringBackoff(t *testing.T) {
++	cases := map[string]struct {
++		newCtx func() (context.Context, context.CancelFunc)
++		want   error
++	}{
++		"canceled": {
++			newCtx: func() (context.Context, context.CancelFunc) {
++				ctx, cancel := context.WithCancel(context.Background())
++				time.AfterFunc(20*time.Millisecond, cancel)
++				return ctx, cancel
++			},
++			want: context.Canceled,
++		},
++		"deadline exceeded": {
++			newCtx: func() (context.Context, context.CancelFunc) {
++				return context.WithTimeout(context.Background(), 20*time.Millisecond)
++			},
++			want: context.DeadlineExceeded,
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			calls := 0
++			c := newRetryConsumer(3, 60_000, handlerFunc(func(context.Context, []byte) error {
++				calls++
++				return errors.New("boom")
++			}))
++			ctx, cancel := tc.newCtx()
++			defer cancel()
++
++			start := time.Now()
++			err := c.processWithRetry(ctx, nil)
++
++			assert.ErrorIs(t, err, tc.want)
++			assert.Equal(t, 1, calls)
++			assert.Less(t, time.Since(start), 5*time.Second)
++		})
++	}
++}
++
++func TestProcessWithRetry_RetriesExhausted(t *testing.T) {
++	handlerErr := errors.New("boom")
++	calls := 0
++	c := newRetryConsumer(3, 10, handlerFunc(func(context.Context, []byte) error {
++		calls++
++		return handlerErr
++	}))
++
++	start := time.Now()
++	err := c.processWithRetry(context.Background(), nil)
++
++	assert.ErrorIs(t, err, handlerErr)
++	assert.EqualError(t, err, "max retries exceeded: boom")
++	assert.Equal(t, 4, calls)
++	assert.GreaterOrEqual(t, time.Since(start), 70*time.Millisecond) // 10 + 20 + 40
++}
