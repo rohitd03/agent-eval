@@ -1,0 +1,169 @@
+diff --git a/internal/consumer/kafka_consumer.go b/internal/consumer/kafka_consumer.go
+index 117697d..c63ae34 100644
+--- a/internal/consumer/kafka_consumer.go
++++ b/internal/consumer/kafka_consumer.go
+@@ -3,6 +3,7 @@ package consumer
+ import (
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"os"
+ 	"os/signal"
+@@ -10,6 +11,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/rohit/cdc-pipeline/internal/config"
++	appErrors "github.com/rohit/cdc-pipeline/internal/errors"
+ 	"github.com/rohit/cdc-pipeline/internal/metrics"
+ 	"github.com/segmentio/kafka-go"
+ 	"go.uber.org/zap"
+@@ -20,10 +22,24 @@ type MessageHandler interface {
+ 	HandleMessage(ctx context.Context, message []byte) error
+ }
+ 
++// messageReader is the subset of *kafka.Reader that Consumer uses.
++type messageReader interface {
++	FetchMessage(ctx context.Context) (kafka.Message, error)
++	CommitMessages(ctx context.Context, msgs ...kafka.Message) error
++	Close() error
++	Stats() kafka.ReaderStats
++}
++
++// messageWriter is the subset of *kafka.Writer used for the DLQ.
++type messageWriter interface {
++	WriteMessages(ctx context.Context, msgs ...kafka.Message) error
++	Close() error
++}
++
+ // Consumer manages Kafka consumption
+ type Consumer struct {
+-	reader     *kafka.Reader
+-	writer     *kafka.Writer // for DLQ
++	reader     messageReader
++	writer     messageWriter // for DLQ
+ 	handler    MessageHandler
+ 	metrics    *metrics.Metrics
+ 	logger     *zap.Logger
+@@ -96,7 +112,9 @@ func (c *Consumer) Start(ctx context.Context) error {
+ 		zap.Strings("brokers", c.config.Brokers),
+ 	)
+ 
+-	go c.lagMonitor.run(consumeCtx)
++	if c.lagMonitor != nil {
++		go c.lagMonitor.run(consumeCtx)
++	}
+ 
+ 	// Main consumption loop
+ 	for {
+@@ -106,10 +124,20 @@ func (c *Consumer) Start(ctx context.Context) error {
+ 			return c.Close()
+ 		default:
+ 			if err := c.consumeMessage(consumeCtx); err != nil {
+-				if err == context.Canceled {
++				if errors.Is(err, context.Canceled) {
+ 					c.logger.Info("context cancelled during message consumption")
+ 					return c.Close()
+ 				}
++				if errors.Is(err, appErrors.ErrDLQWriteFailed) {
++					// Stop without fetching further messages: committing any later
++					// offset would skip the failed one. The orchestrator restarts us
++					// and the message is redelivered.
++					c.logger.Error("stopping consumer: message could not be stored in DLQ", zap.Error(err))
++					if closeErr := c.Close(); closeErr != nil {
++						c.logger.Error("error closing consumer after DLQ failure", zap.Error(closeErr))
++					}
++					return err
++				}
+ 				c.logger.Error("error consuming message", zap.Error(err))
+ 				// Continue processing despite errors
+ 			}
+@@ -117,12 +145,20 @@ func (c *Consumer) Start(ctx context.Context) error {
+ 	}
+ }
+ 
+-// consumeMessage reads and processes a single message
++// consumeMessage reads and processes a single message.
++//
++// Offset handling guarantees:
++//   - The offset is committed only once the message was processed, or its
++//     failure was durably stored in the DLQ.
++//   - If the DLQ write fails, the offset is not committed and an error wrapping
++//     appErrors.ErrDLQWriteFailed is returned.
++//   - If ctx is cancelled, the message is neither sent to the DLQ nor committed,
++//     and context.Canceled is returned.
+ func (c *Consumer) consumeMessage(ctx context.Context) error {
+ 	msg, err := c.reader.FetchMessage(ctx)
+ 	if err != nil {
+-		if err == context.Canceled {
+-			return err
++		if errors.Is(err, context.Canceled) {
++			return context.Canceled
+ 		}
+ 		c.metrics.KafkaProcessingErrors.WithLabelValues(c.config.Topic, "fetch_error").Inc()
+ 		return fmt.Errorf("failed to fetch message: %w", err)
+@@ -148,20 +184,34 @@ func (c *Consumer) consumeMessage(ctx context.Context) error {
+ 	// Record processing duration
+ 	c.metrics.KafkaProcessingDuration.WithLabelValues(msg.Topic).Observe(time.Since(start).Seconds())
+ 
++	// Shutdown interrupted processing: leave the message uncommitted so it is
++	// redelivered, and do not send it to the DLQ.
++	if ctx.Err() != nil {
++		c.logger.Info("context cancelled while processing message; offset not committed",
++			zap.Int64("offset", msg.Offset),
++		)
++		return context.Canceled
++	}
++
+ 	if err != nil {
+ 		c.logger.Error("failed to process message after retries",
+ 			zap.Error(err),
+ 			zap.Int64("offset", msg.Offset),
+ 		)
+ 
+-		// Send to DLQ
++		c.metrics.KafkaProcessingErrors.WithLabelValues(c.config.Topic, "processing_error").Inc()
++
++		// Send to DLQ. Only commit the offset once the failure is stored there;
++		// otherwise the message would be lost from both the topic and the DLQ.
+ 		if dlqErr := c.sendToDLQ(ctx, msg, err); dlqErr != nil {
+-			c.logger.Error("failed to send message to DLQ", zap.Error(dlqErr))
++			if ctx.Err() != nil {
++				return context.Canceled
++			}
++			c.metrics.KafkaProcessingErrors.WithLabelValues(c.config.Topic, "dlq_error").Inc()
++			return fmt.Errorf("%w (offset %d): %w", appErrors.ErrDLQWriteFailed, msg.Offset, dlqErr)
+ 		}
+ 
+-		c.metrics.KafkaProcessingErrors.WithLabelValues(c.config.Topic, "processing_error").Inc()
+-
+-		// Commit offset even on error to avoid reprocessing
++		// Commit offset now that the message is stored in the DLQ
+ 		if commitErr := c.reader.CommitMessages(ctx, msg); commitErr != nil {
+ 			c.logger.Error("failed to commit offset", zap.Error(commitErr))
+ 			return fmt.Errorf("failed to commit offset: %w", commitErr)
+@@ -191,7 +241,11 @@ func (c *Consumer) processWithRetry(ctx context.Context, message []byte) error {
+ 				zap.Int("attempt", attempt),
+ 				zap.Duration("backoff", backoff),
+ 			)
+-			time.Sleep(backoff)
++			select {
++			case <-ctx.Done():
++				return ctx.Err()
++			case <-time.After(backoff):
++			}
+ 		}
+ 
+ 		err := c.handler.HandleMessage(ctx, message)
+diff --git a/internal/errors/errors.go b/internal/errors/errors.go
+index 26729d6..59c0967 100644
+--- a/internal/errors/errors.go
++++ b/internal/errors/errors.go
+@@ -10,6 +10,7 @@ var (
+ 	ErrElasticsearchUnavailable = errors.New("elasticsearch unavailable")
+ 	ErrKafkaUnavailable         = errors.New("kafka unavailable")
+ 	ErrDatabaseUnavailable      = errors.New("database unavailable")
++	ErrDLQWriteFailed           = errors.New("failed to write message to dead letter queue")
+ 	ErrInvalidInput             = errors.New("invalid input")
+ 	ErrUnknownOperation         = errors.New("unknown operation")
+ 	ErrMissingAfterField        = errors.New("missing after field in debezium event")

@@ -1,0 +1,264 @@
+diff --git a/internal/consumer/kafka_consumer.go b/internal/consumer/kafka_consumer.go
+index 117697d..f8ab3fa 100644
+--- a/internal/consumer/kafka_consumer.go
++++ b/internal/consumer/kafka_consumer.go
+@@ -3,6 +3,7 @@ package consumer
+ import (
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"os"
+ 	"os/signal"
+@@ -10,6 +11,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/rohit/cdc-pipeline/internal/config"
++	appErrors "github.com/rohit/cdc-pipeline/internal/errors"
+ 	"github.com/rohit/cdc-pipeline/internal/metrics"
+ 	"github.com/segmentio/kafka-go"
+ 	"go.uber.org/zap"
+@@ -20,10 +22,24 @@ type MessageHandler interface {
+ 	HandleMessage(ctx context.Context, message []byte) error
+ }
+ 
++// messageReader is the subset of *kafka.Reader that Consumer needs
++type messageReader interface {
++	FetchMessage(ctx context.Context) (kafka.Message, error)
++	CommitMessages(ctx context.Context, msgs ...kafka.Message) error
++	Close() error
++	Stats() kafka.ReaderStats
++}
++
++// messageWriter is the subset of *kafka.Writer that Consumer needs
++type messageWriter interface {
++	WriteMessages(ctx context.Context, msgs ...kafka.Message) error
++	Close() error
++}
++
+ // Consumer manages Kafka consumption
+ type Consumer struct {
+-	reader     *kafka.Reader
+-	writer     *kafka.Writer // for DLQ
++	reader     messageReader
++	writer     messageWriter // for DLQ
+ 	handler    MessageHandler
+ 	metrics    *metrics.Metrics
+ 	logger     *zap.Logger
+@@ -54,6 +70,9 @@ func NewConsumer(cfg *config.KafkaConfig, handler MessageHandler, metrics *metri
+ 		Addr:     kafka.TCP(cfg.Brokers...),
+ 		Topic:    cfg.DLQTopic,
+ 		Balancer: &kafka.LeastBytes{},
++		// Wait for the brokers to acknowledge the write. The offset is committed
++		// once it succeeds, so an unacknowledged write could lose the message.
++		RequiredAcks: kafka.RequireAll,
+ 		Logger: kafka.LoggerFunc(func(msg string, args ...interface{}) {
+ 			logger.Debug(fmt.Sprintf(msg, args...))
+ 		}),
+@@ -73,7 +92,8 @@ func NewConsumer(cfg *config.KafkaConfig, handler MessageHandler, metrics *metri
+ 	}
+ }
+ 
+-// Start begins consuming messages
++// Start begins consuming messages. It returns an error wrapping
++// ErrDLQWriteFailed if a failed message could not be stored in the DLQ.
+ func (c *Consumer) Start(ctx context.Context) error {
+ 	// Setup graceful shutdown
+ 	sigChan := make(chan os.Signal, 1)
+@@ -106,7 +126,15 @@ func (c *Consumer) Start(ctx context.Context) error {
+ 			return c.Close()
+ 		default:
+ 			if err := c.consumeMessage(consumeCtx); err != nil {
+-				if err == context.Canceled {
++				if errors.Is(err, appErrors.ErrDLQWriteFailed) {
++					// Stop here: committing any later offset would skip this message
++					c.logger.Error("stopping consumer, message will be redelivered", zap.Error(err))
++					if closeErr := c.Close(); closeErr != nil {
++						c.logger.Error("failed to close consumer", zap.Error(closeErr))
++					}
++					return err
++				}
++				if errors.Is(err, context.Canceled) {
+ 					c.logger.Info("context cancelled during message consumption")
+ 					return c.Close()
+ 				}
+@@ -148,20 +176,30 @@ func (c *Consumer) consumeMessage(ctx context.Context) error {
+ 	// Record processing duration
+ 	c.metrics.KafkaProcessingDuration.WithLabelValues(msg.Topic).Observe(time.Since(start).Seconds())
+ 
++	// On shutdown, leave the message uncommitted and out of the DLQ so it is redelivered
++	if ctxErr := ctx.Err(); ctxErr != nil {
++		return ctxErr
++	}
++
+ 	if err != nil {
+ 		c.logger.Error("failed to process message after retries",
+ 			zap.Error(err),
+ 			zap.Int64("offset", msg.Offset),
+ 		)
+ 
++		c.metrics.KafkaProcessingErrors.WithLabelValues(c.config.Topic, "processing_error").Inc()
++
+ 		// Send to DLQ
+ 		if dlqErr := c.sendToDLQ(ctx, msg, err); dlqErr != nil {
+-			c.logger.Error("failed to send message to DLQ", zap.Error(dlqErr))
++			// A write aborted by shutdown is not a DLQ failure
++			if ctx.Err() != nil && errors.Is(dlqErr, context.Canceled) {
++				return ctx.Err()
++			}
++			return fmt.Errorf("%w: partition %d offset %d: %w",
++				appErrors.ErrDLQWriteFailed, msg.Partition, msg.Offset, dlqErr)
+ 		}
+ 
+-		c.metrics.KafkaProcessingErrors.WithLabelValues(c.config.Topic, "processing_error").Inc()
+-
+-		// Commit offset even on error to avoid reprocessing
++		// The message is stored in the DLQ, so it is safe to move past it
+ 		if commitErr := c.reader.CommitMessages(ctx, msg); commitErr != nil {
+ 			c.logger.Error("failed to commit offset", zap.Error(commitErr))
+ 			return fmt.Errorf("failed to commit offset: %w", commitErr)
+@@ -191,7 +229,11 @@ func (c *Consumer) processWithRetry(ctx context.Context, message []byte) error {
+ 				zap.Int("attempt", attempt),
+ 				zap.Duration("backoff", backoff),
+ 			)
+-			time.Sleep(backoff)
++			select {
++			case <-ctx.Done():
++				return ctx.Err()
++			case <-time.After(backoff):
++			}
+ 		}
+ 
+ 		err := c.handler.HandleMessage(ctx, message)
+diff --git a/internal/consumer/kafka_consumer_test.go b/internal/consumer/kafka_consumer_test.go
+new file mode 100644
+index 0000000..147af18
+--- /dev/null
++++ b/internal/consumer/kafka_consumer_test.go
+@@ -0,0 +1,116 @@
++package consumer
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/rohit/cdc-pipeline/internal/config"
++	appErrors "github.com/rohit/cdc-pipeline/internal/errors"
++	"github.com/rohit/cdc-pipeline/internal/metrics"
++	"github.com/segmentio/kafka-go"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/mock"
++	"go.uber.org/zap"
++)
++
++// fakeReader serves queued messages, then cancels the context.
++type fakeReader struct {
++	queue     []kafka.Message
++	cancel    context.CancelFunc
++	fetched   int
++	committed []int64
++}
++
++func (r *fakeReader) FetchMessage(context.Context) (kafka.Message, error) {
++	if r.fetched == len(r.queue) {
++		r.cancel()
++		return kafka.Message{}, context.Canceled
++	}
++	r.fetched++
++	return r.queue[r.fetched-1], nil
++}
++
++func (r *fakeReader) CommitMessages(_ context.Context, msgs ...kafka.Message) error {
++	for _, m := range msgs {
++		r.committed = append(r.committed, m.Offset)
++	}
++	return nil
++}
++
++func (r *fakeReader) Close() error             { return nil }
++func (r *fakeReader) Stats() kafka.ReaderStats { return kafka.ReaderStats{} }
++
++type fakeWriter struct {
++	err    error
++	writes int
++}
++
++func (w *fakeWriter) WriteMessages(context.Context, ...kafka.Message) error {
++	w.writes++
++	return w.err
++}
++
++func (w *fakeWriter) Close() error { return nil }
++
++type handlerFunc func() error
++
++func (f handlerFunc) HandleMessage(context.Context, []byte) error { return f() }
++
++func runConsumer(t *testing.T, writer *fakeWriter, maxRetries int, handle func(context.CancelFunc) error) (*fakeReader, error) {
++	t.Helper()
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++
++	reader := &fakeReader{queue: []kafka.Message{{Offset: 1}, {Offset: 2}}, cancel: cancel}
++	client := new(mockKafkaQuerier)
++	client.On("Metadata", mock.Anything, mock.Anything).Return(nil, errors.New("no broker"))
++	monitor, _ := newTestMonitor(client)
++
++	c := &Consumer{
++		reader:     reader,
++		writer:     writer,
++		handler:    handlerFunc(func() error { return handle(cancel) }),
++		metrics:    metrics.NewMetrics(),
++		logger:     zap.NewNop(),
++		config:     &config.KafkaConfig{MaxRetries: maxRetries, RetryBaseMs: 60_000},
++		lagMonitor: monitor,
++	}
++	return reader, c.Start(ctx)
++}
++
++func alwaysFail(context.CancelFunc) error { return errors.New("boom") }
++
++func TestConsumer_DLQWriteFails_StopsWithoutCommitting(t *testing.T) {
++	reader, err := runConsumer(t, &fakeWriter{err: errors.New("broker down")}, 0, alwaysFail)
++
++	assert.ErrorIs(t, err, appErrors.ErrDLQWriteFailed)
++	assert.Equal(t, 1, reader.fetched)
++	assert.Empty(t, reader.committed)
++}
++
++func TestConsumer_DLQWriteSucceeds_CommitsAndContinues(t *testing.T) {
++	writer := &fakeWriter{}
++	reader, err := runConsumer(t, writer, 0, alwaysFail)
++
++	assert.NoError(t, err)
++	assert.Equal(t, 2, writer.writes)
++	assert.Equal(t, []int64{1, 2}, reader.committed)
++}
++
++// The long RetryBaseMs also checks that cancellation interrupts the backoff.
++func TestConsumer_CancelledDuringProcessing_NoDLQNoCommit(t *testing.T) {
++	for name, result := range map[string]error{"handler fails": context.Canceled, "handler succeeds": nil} {
++		t.Run(name, func(t *testing.T) {
++			writer := &fakeWriter{}
++			reader, err := runConsumer(t, writer, 3, func(cancel context.CancelFunc) error {
++				cancel()
++				return result
++			})
++
++			assert.NoError(t, err)
++			assert.Zero(t, writer.writes)
++			assert.Empty(t, reader.committed)
++		})
++	}
++}
+diff --git a/internal/errors/errors.go b/internal/errors/errors.go
+index 26729d6..77f5e61 100644
+--- a/internal/errors/errors.go
++++ b/internal/errors/errors.go
+@@ -14,4 +14,5 @@ var (
+ 	ErrUnknownOperation         = errors.New("unknown operation")
+ 	ErrMissingAfterField        = errors.New("missing after field in debezium event")
+ 	ErrMissingBeforeField       = errors.New("missing before field in debezium event")
++	ErrDLQWriteFailed           = errors.New("dead letter queue write failed")
+ )

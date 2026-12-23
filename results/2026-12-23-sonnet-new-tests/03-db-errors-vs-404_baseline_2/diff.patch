@@ -1,0 +1,225 @@
+diff --git a/internal/db/postgres.go b/internal/db/postgres.go
+index 3fd8fe0..6f8672d 100644
+--- a/internal/db/postgres.go
++++ b/internal/db/postgres.go
+@@ -3,14 +3,17 @@ package db
+ import (
+ 	"context"
+ 	"embed"
++	"errors"
+ 	"fmt"
+ 	"sort"
+ 	"strings"
+ 	"time"
+ 
+ 	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgconn"
+ 	"github.com/jackc/pgx/v5/pgxpool"
+ 	"github.com/rohit/cdc-pipeline/internal/config"
++	appErrors "github.com/rohit/cdc-pipeline/internal/errors"
+ 	"github.com/rohit/cdc-pipeline/internal/model"
+ 	"go.uber.org/zap"
+ )
+@@ -114,6 +117,23 @@ func (db *DB) RunMigrations(ctx context.Context) error {
+ 	return nil
+ }
+ 
++// invalidTextRepresentation is the SQLSTATE Postgres returns when a value
++// cannot be parsed as the column type, such as a malformed UUID.
++const invalidTextRepresentation = "22P02"
++
++// orderError wraps the error from a single-order query. It adds
++// ErrOrderNotFound only when no such order can be returned: there is no
++// matching row, or the id is not a valid UUID. The original error stays in the
++// chain in every case.
++func orderError(op, id string, err error) error {
++	var pgErr *pgconn.PgError
++	if errors.Is(err, pgx.ErrNoRows) ||
++		(errors.As(err, &pgErr) && pgErr.Code == invalidTextRepresentation) {
++		return fmt.Errorf("postgres: failed to %s %s: %w: %w", op, id, appErrors.ErrOrderNotFound, err)
++	}
++	return fmt.Errorf("postgres: failed to %s: %w", op, err)
++}
++
+ // CreateOrder inserts a new order into the database
+ func (db *DB) CreateOrder(ctx context.Context, order *model.Order) (*model.Order, error) {
+ 	query := `
+@@ -197,10 +217,7 @@ func (db *DB) UpdateOrderStatus(ctx context.Context, id string, status model.Ord
+ 	)
+ 
+ 	if err != nil {
+-		if err == pgx.ErrNoRows {
+-			return nil, fmt.Errorf("postgres: %w", fmt.Errorf("order with id %s not found", id))
+-		}
+-		return nil, fmt.Errorf("postgres: failed to update order status: %w", err)
++		return nil, orderError("update order status", id, err)
+ 	}
+ 
+ 	return &result, nil
+@@ -235,10 +252,7 @@ func (db *DB) GetOrderByID(ctx context.Context, id string) (*model.Order, error)
+ 	)
+ 
+ 	if err != nil {
+-		if err == pgx.ErrNoRows {
+-			return nil, fmt.Errorf("postgres: %w", fmt.Errorf("order with id %s not found", id))
+-		}
+-		return nil, fmt.Errorf("postgres: failed to get order: %w", err)
++		return nil, orderError("get order", id, err)
+ 	}
+ 
+ 	return &result, nil
+@@ -299,11 +313,11 @@ func (db *DB) DeleteOrder(ctx context.Context, id string) error {
+ 
+ 	result, err := db.pool.Exec(ctx, query, id)
+ 	if err != nil {
+-		return fmt.Errorf("postgres: failed to delete order: %w", err)
++		return orderError("delete order", id, err)
+ 	}
+ 
+ 	if result.RowsAffected() == 0 {
+-		return fmt.Errorf("postgres: %w", fmt.Errorf("order with id %s not found", id))
++		return fmt.Errorf("postgres: order with id %s: %w", id, appErrors.ErrOrderNotFound)
+ 	}
+ 
+ 	return nil
+diff --git a/internal/db/postgres_test.go b/internal/db/postgres_test.go
+new file mode 100644
+index 0000000..d1c810b
+--- /dev/null
++++ b/internal/db/postgres_test.go
+@@ -0,0 +1,35 @@
++package db
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgconn"
++	appErrors "github.com/rohit/cdc-pipeline/internal/errors"
++	"github.com/stretchr/testify/assert"
++)
++
++func TestOrderError(t *testing.T) {
++	tests := []struct {
++		name     string
++		err      error
++		notFound bool
++	}{
++		{"no rows", pgx.ErrNoRows, true},
++		{"invalid uuid", &pgconn.PgError{Code: "22P02"}, true},
++		{"server shutting down", &pgconn.PgError{Code: "57P01"}, false},
++		{"timeout", context.DeadlineExceeded, false},
++		{"connection failure", errors.New("connection refused"), false},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			err := orderError("get order", "some-id", tt.err)
++
++			assert.ErrorIs(t, err, tt.err)
++			assert.Equal(t, tt.notFound, errors.Is(err, appErrors.ErrOrderNotFound))
++		})
++	}
++}
+diff --git a/internal/service/order_service.go b/internal/service/order_service.go
+index c626cce..6aa5f2b 100644
+--- a/internal/service/order_service.go
++++ b/internal/service/order_service.go
+@@ -105,7 +105,7 @@ func (s *orderService) UpdateOrderStatus(ctx context.Context, id string, newStat
+ 			zap.Error(err),
+ 			zap.String("order_id", id),
+ 		)
+-		return nil, fmt.Errorf("service: %w", appErrors.ErrOrderNotFound)
++		return nil, fmt.Errorf("service: %w", err)
+ 	}
+ 
+ 	// Validate status transition
+@@ -146,7 +146,7 @@ func (s *orderService) GetOrderByID(ctx context.Context, id string) (*model.Orde
+ 			zap.Error(err),
+ 			zap.String("order_id", id),
+ 		)
+-		return nil, fmt.Errorf("service: %w", appErrors.ErrOrderNotFound)
++		return nil, fmt.Errorf("service: %w", err)
+ 	}
+ 
+ 	return order, nil
+@@ -186,7 +186,7 @@ func (s *orderService) DeleteOrder(ctx context.Context, id string) error {
+ 			zap.Error(err),
+ 			zap.String("order_id", id),
+ 		)
+-		return fmt.Errorf("service: %w", appErrors.ErrOrderNotFound)
++		return fmt.Errorf("service: %w", err)
+ 	}
+ 
+ 	s.metrics.OrdersDeletedTotal.Inc()
+diff --git a/tests/unit/order_db_error_test.go b/tests/unit/order_db_error_test.go
+new file mode 100644
+index 0000000..f75e1ff
+--- /dev/null
++++ b/tests/unit/order_db_error_test.go
+@@ -0,0 +1,63 @@
++package unit
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/rohit/cdc-pipeline/internal/api/handler"
++	"github.com/rohit/cdc-pipeline/internal/metrics"
++	"github.com/rohit/cdc-pipeline/internal/model"
++	"github.com/rohit/cdc-pipeline/internal/service"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/mock"
++	"go.uber.org/zap"
++)
++
++// A database failure must reach the client as a 500, never as a 404.
++func TestOrderEndpoints_DatabaseFailure(t *testing.T) {
++	dbErr := errors.New("connection refused")
++	pending := &model.Order{ID: "pending", Status: model.StatusPending}
++
++	database := new(MockDB)
++	database.On("GetOrderByID", mock.Anything, "down").Return(nil, dbErr)
++	database.On("GetOrderByID", mock.Anything, "pending").Return(pending, nil)
++	database.On("UpdateOrderStatus", mock.Anything, "pending", model.StatusConfirmed).Return(nil, dbErr)
++	database.On("DeleteOrder", mock.Anything, "down").Return(dbErr)
++
++	svc := service.NewOrderService(database, metrics.NewMetrics(), zap.NewNop())
++	h := handler.NewOrderHandler(svc, nil, zap.NewNop())
++	router := chi.NewRouter()
++	router.Get("/{id}", h.GetOrderByID)
++	router.Put("/{id}/status", h.UpdateOrderStatus)
++	router.Delete("/{id}", h.DeleteOrder)
++
++	ctx := context.Background()
++	_, err := svc.GetOrderByID(ctx, "down")
++	assert.ErrorIs(t, err, dbErr)
++	_, err = svc.UpdateOrderStatus(ctx, "down", model.StatusConfirmed)
++	assert.ErrorIs(t, err, dbErr)
++	_, err = svc.UpdateOrderStatus(ctx, "pending", model.StatusConfirmed)
++	assert.ErrorIs(t, err, dbErr)
++	assert.ErrorIs(t, svc.DeleteOrder(ctx, "down"), dbErr)
++
++	requests := []struct{ method, path string }{
++		{http.MethodGet, "/down"},
++		{http.MethodPut, "/down/status"},
++		{http.MethodPut, "/pending/status"},
++		{http.MethodDelete, "/down"},
++	}
++	for _, r := range requests {
++		req := httptest.NewRequest(r.method, r.path, strings.NewReader(`{"status":"confirmed"}`))
++		w := httptest.NewRecorder()
++
++		router.ServeHTTP(w, req)
++
++		assert.Equal(t, http.StatusInternalServerError, w.Code, "%s %s", r.method, r.path)
++	}
++	database.AssertExpectations(t)
++}

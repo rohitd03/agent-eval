@@ -1,0 +1,32 @@
+== build: ok=true
+
+== vet: ok=true
+
+== suite: ok=true
+?   	github.com/rohit/cdc-pipeline/internal/api	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/api/handler	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/api/middleware	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/config	[no test files]
+ok  	github.com/rohit/cdc-pipeline/internal/consumer	0.186s
+?   	github.com/rohit/cdc-pipeline/internal/db	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/elasticsearch	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/errors	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/metrics	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/model	[no test files]
+?   	github.com/rohit/cdc-pipeline/internal/service	[no test files]
+ok  	github.com/rohit/cdc-pipeline/tests/unit	0.189s
+
+== task: ok=true
+=== RUN   TestHiddenDLQRejectedWriteIsAnError
+--- PASS: TestHiddenDLQRejectedWriteIsAnError (1.00s)
+=== RUN   TestHiddenDLQAcceptedWriteSucceeds
+--- PASS: TestHiddenDLQAcceptedWriteSucceeds (1.00s)
+=== RUN   TestHiddenDLQFailureStopsWithoutCommit
+--- PASS: TestHiddenDLQFailureStopsWithoutCommit (0.00s)
+=== RUN   TestHiddenDLQSuccessCommitsAndContinues
+--- PASS: TestHiddenDLQSuccessCommitsAndContinues (0.00s)
+=== RUN   TestHiddenShutdownMidMessage
+--- PASS: TestHiddenShutdownMidMessage (0.00s)
+PASS
+ok  	github.com/rohit/cdc-pipeline/internal/consumer	2.274s
+

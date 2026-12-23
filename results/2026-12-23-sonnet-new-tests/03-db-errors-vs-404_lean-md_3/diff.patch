@@ -1,0 +1,370 @@
+diff --git a/internal/db/postgres.go b/internal/db/postgres.go
+index 3fd8fe0..632ad44 100644
+--- a/internal/db/postgres.go
++++ b/internal/db/postgres.go
+@@ -3,18 +3,35 @@ package db
+ import (
+ 	"context"
+ 	"embed"
++	"errors"
+ 	"fmt"
+ 	"sort"
+ 	"strings"
+ 	"time"
+ 
+ 	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgconn"
+ 	"github.com/jackc/pgx/v5/pgxpool"
+ 	"github.com/rohit/cdc-pipeline/internal/config"
++	appErrors "github.com/rohit/cdc-pipeline/internal/errors"
+ 	"github.com/rohit/cdc-pipeline/internal/model"
+ 	"go.uber.org/zap"
+ )
+ 
++// invalidTextRepresentation is the SQLSTATE Postgres returns for a malformed UUID.
++const invalidTextRepresentation = "22P02"
++
++// singleOrderError wraps a failed query on one order by id. It adds
++// ErrOrderNotFound only when the error shows that no such order can exist.
++func singleOrderError(action, id string, err error) error {
++	var pgErr *pgconn.PgError
++	if errors.Is(err, pgx.ErrNoRows) ||
++		(errors.As(err, &pgErr) && pgErr.Code == invalidTextRepresentation) {
++		return fmt.Errorf("postgres: order with id %s: %w: %w", id, appErrors.ErrOrderNotFound, err)
++	}
++	return fmt.Errorf("postgres: failed to %s: %w", action, err)
++}
++
+ //go:embed migrations/*.sql
+ var migrationsFS embed.FS
+ 
+@@ -197,10 +214,7 @@ func (db *DB) UpdateOrderStatus(ctx context.Context, id string, status model.Ord
+ 	)
+ 
+ 	if err != nil {
+-		if err == pgx.ErrNoRows {
+-			return nil, fmt.Errorf("postgres: %w", fmt.Errorf("order with id %s not found", id))
+-		}
+-		return nil, fmt.Errorf("postgres: failed to update order status: %w", err)
++		return nil, singleOrderError("update order status", id, err)
+ 	}
+ 
+ 	return &result, nil
+@@ -235,10 +249,7 @@ func (db *DB) GetOrderByID(ctx context.Context, id string) (*model.Order, error)
+ 	)
+ 
+ 	if err != nil {
+-		if err == pgx.ErrNoRows {
+-			return nil, fmt.Errorf("postgres: %w", fmt.Errorf("order with id %s not found", id))
+-		}
+-		return nil, fmt.Errorf("postgres: failed to get order: %w", err)
++		return nil, singleOrderError("get order", id, err)
+ 	}
+ 
+ 	return &result, nil
+@@ -299,11 +310,11 @@ func (db *DB) DeleteOrder(ctx context.Context, id string) error {
+ 
+ 	result, err := db.pool.Exec(ctx, query, id)
+ 	if err != nil {
+-		return fmt.Errorf("postgres: failed to delete order: %w", err)
++		return singleOrderError("delete order", id, err)
+ 	}
+ 
+ 	if result.RowsAffected() == 0 {
+-		return fmt.Errorf("postgres: %w", fmt.Errorf("order with id %s not found", id))
++		return fmt.Errorf("postgres: order with id %s: %w", id, appErrors.ErrOrderNotFound)
+ 	}
+ 
+ 	return nil
+diff --git a/internal/db/postgres_errors_test.go b/internal/db/postgres_errors_test.go
+new file mode 100644
+index 0000000..dad3feb
+--- /dev/null
++++ b/internal/db/postgres_errors_test.go
+@@ -0,0 +1,140 @@
++package db
++
++import (
++	"context"
++	"errors"
++	"net"
++	"strings"
++	"testing"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5/pgconn"
++	"github.com/jackc/pgx/v5/pgproto3"
++	"github.com/jackc/pgx/v5/pgxpool"
++	appErrors "github.com/rohit/cdc-pipeline/internal/errors"
++	"github.com/rohit/cdc-pipeline/internal/model"
++)
++
++// fakePostgres speaks enough of the wire protocol for queries that match no
++// rows. A non-empty failCode makes every execution fail with that SQLSTATE.
++// Otherwise a malformed id fails with 22P02, as a uuid column does.
++func fakePostgres(t *testing.T, failCode string) *DB {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { ln.Close() })
++
++	go func() {
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go serveFake(conn, failCode)
++		}
++	}()
++
++	pool, err := pgxpool.New(context.Background(), "postgres://u@"+ln.Addr().String()+"/d?sslmode=disable")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(pool.Close)
++	return &DB{pool: pool}
++}
++
++func serveFake(conn net.Conn, failCode string) {
++	defer conn.Close()
++	b := pgproto3.NewBackend(conn, conn)
++	if _, err := b.ReceiveStartupMessage(); err != nil {
++		return
++	}
++	b.Send(&pgproto3.AuthenticationOk{})
++	b.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
++
++	var params []uint32
++	failed := false // after an error, skip messages until Sync
++	for b.Flush() == nil {
++		msg, err := b.Receive()
++		if err != nil {
++			return
++		}
++		if _, ok := msg.(*pgproto3.Sync); ok {
++			failed = false
++			b.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
++			continue
++		}
++		if failed {
++			continue
++		}
++		switch m := msg.(type) {
++		case *pgproto3.Parse:
++			params = []uint32{2950} // id uuid
++			if strings.Contains(m.Query, "$2") {
++				params = []uint32{1043, 2950} // status varchar, id uuid
++			}
++			b.Send(&pgproto3.ParseComplete{})
++		case *pgproto3.Describe:
++			if m.ObjectType == 'S' {
++				b.Send(&pgproto3.ParameterDescription{ParameterOIDs: params})
++			}
++			b.Send(&pgproto3.NoData{})
++		case *pgproto3.Bind:
++			id := m.Parameters[len(m.Parameters)-1]
++			code := failCode
++			if _, err := uuid.ParseBytes(id); code == "" && err != nil && len(id) != 16 {
++				code = "22P02"
++			}
++			if code != "" {
++				failed = true
++				b.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: code, Message: "boom"})
++				continue
++			}
++			b.Send(&pgproto3.BindComplete{})
++		case *pgproto3.Execute:
++			b.Send(&pgproto3.CommandComplete{CommandTag: []byte("DELETE 0")})
++		}
++	}
++}
++
++func TestSingleOrderErrors(t *testing.T) {
++	ctx := context.Background()
++	ops := map[string]func(*DB, string) error{
++		"get": func(d *DB, id string) error {
++			_, err := d.GetOrderByID(ctx, id)
++			return err
++		},
++		"update": func(d *DB, id string) error {
++			_, err := d.UpdateOrderStatus(ctx, id, model.StatusConfirmed)
++			return err
++		},
++		"delete": func(d *DB, id string) error { return d.DeleteOrder(ctx, id) },
++	}
++	cases := []struct {
++		name, id, failCode, wantCode string
++		notFound                     bool
++	}{
++		{name: "missing order", id: uuid.NewString(), notFound: true},
++		{name: "malformed id", id: "not-a-uuid", wantCode: "22P02", notFound: true},
++		{name: "server failure", id: uuid.NewString(), failCode: "57P01", wantCode: "57P01"},
++	}
++
++	for op, call := range ops {
++		for _, tc := range cases {
++			t.Run(op+"/"+tc.name, func(t *testing.T) {
++				err := call(fakePostgres(t, tc.failCode), tc.id)
++				if err == nil {
++					t.Fatal("expected an error")
++				}
++				if got := errors.Is(err, appErrors.ErrOrderNotFound); got != tc.notFound {
++					t.Errorf("not found = %v, want %v: %v", got, tc.notFound, err)
++				}
++				var pgErr *pgconn.PgError
++				if tc.wantCode != "" && (!errors.As(err, &pgErr) || pgErr.Code != tc.wantCode) {
++					t.Errorf("want SQLSTATE %s in chain: %v", tc.wantCode, err)
++				}
++			})
++		}
++	}
++}
+diff --git a/internal/service/order_service.go b/internal/service/order_service.go
+index c626cce..6aa5f2b 100644
+--- a/internal/service/order_service.go
++++ b/internal/service/order_service.go
+@@ -105,7 +105,7 @@ func (s *orderService) UpdateOrderStatus(ctx context.Context, id string, newStat
+ 			zap.Error(err),
+ 			zap.String("order_id", id),
+ 		)
+-		return nil, fmt.Errorf("service: %w", appErrors.ErrOrderNotFound)
++		return nil, fmt.Errorf("service: %w", err)
+ 	}
+ 
+ 	// Validate status transition
+@@ -146,7 +146,7 @@ func (s *orderService) GetOrderByID(ctx context.Context, id string) (*model.Orde
+ 			zap.Error(err),
+ 			zap.String("order_id", id),
+ 		)
+-		return nil, fmt.Errorf("service: %w", appErrors.ErrOrderNotFound)
++		return nil, fmt.Errorf("service: %w", err)
+ 	}
+ 
+ 	return order, nil
+@@ -186,7 +186,7 @@ func (s *orderService) DeleteOrder(ctx context.Context, id string) error {
+ 			zap.Error(err),
+ 			zap.String("order_id", id),
+ 		)
+-		return fmt.Errorf("service: %w", appErrors.ErrOrderNotFound)
++		return fmt.Errorf("service: %w", err)
+ 	}
+ 
+ 	s.metrics.OrdersDeletedTotal.Inc()
+diff --git a/tests/unit/order_db_errors_test.go b/tests/unit/order_db_errors_test.go
+new file mode 100644
+index 0000000..792e165
+--- /dev/null
++++ b/tests/unit/order_db_errors_test.go
+@@ -0,0 +1,109 @@
++package unit
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/rohit/cdc-pipeline/internal/api/handler"
++	appErrors "github.com/rohit/cdc-pipeline/internal/errors"
++	"github.com/rohit/cdc-pipeline/internal/metrics"
++	"github.com/rohit/cdc-pipeline/internal/model"
++	"github.com/rohit/cdc-pipeline/internal/service"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/mock"
++	"go.uber.org/zap"
++)
++
++// A database failure must not be reported as a missing order.
++func TestOrderDatabaseFailureIsNotNotFound(t *testing.T) {
++	outage := errors.New("connection refused")
++	pending := &model.Order{ID: "order-123", Status: model.StatusPending}
++
++	tests := []struct {
++		name      string
++		method    string
++		body      string
++		setupMock func(*MockDB)
++		call      func(service.OrderService) error
++		serve     func(*handler.OrderHandler) http.HandlerFunc
++	}{
++		{
++			name:   "get",
++			method: http.MethodGet,
++			setupMock: func(m *MockDB) {
++				m.On("GetOrderByID", mock.Anything, "order-123").Return(nil, outage)
++			},
++			call: func(s service.OrderService) error {
++				_, err := s.GetOrderByID(context.Background(), "order-123")
++				return err
++			},
++			serve: func(h *handler.OrderHandler) http.HandlerFunc { return h.GetOrderByID },
++		},
++		{
++			name:   "update status, read fails",
++			method: http.MethodPut,
++			body:   `{"status":"confirmed"}`,
++			setupMock: func(m *MockDB) {
++				m.On("GetOrderByID", mock.Anything, "order-123").Return(nil, outage)
++			},
++			call: func(s service.OrderService) error {
++				_, err := s.UpdateOrderStatus(context.Background(), "order-123", model.StatusConfirmed)
++				return err
++			},
++			serve: func(h *handler.OrderHandler) http.HandlerFunc { return h.UpdateOrderStatus },
++		},
++		{
++			name:   "update status, write fails",
++			method: http.MethodPut,
++			body:   `{"status":"confirmed"}`,
++			setupMock: func(m *MockDB) {
++				m.On("GetOrderByID", mock.Anything, "order-123").Return(pending, nil)
++				m.On("UpdateOrderStatus", mock.Anything, "order-123", model.StatusConfirmed).Return(nil, outage)
++			},
++			call: func(s service.OrderService) error {
++				_, err := s.UpdateOrderStatus(context.Background(), "order-123", model.StatusConfirmed)
++				return err
++			},
++			serve: func(h *handler.OrderHandler) http.HandlerFunc { return h.UpdateOrderStatus },
++		},
++		{
++			name:   "delete",
++			method: http.MethodDelete,
++			setupMock: func(m *MockDB) {
++				m.On("DeleteOrder", mock.Anything, "order-123").Return(outage)
++			},
++			call: func(s service.OrderService) error {
++				return s.DeleteOrder(context.Background(), "order-123")
++			},
++			serve: func(h *handler.OrderHandler) http.HandlerFunc { return h.DeleteOrder },
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			mockDB := new(MockDB)
++			tt.setupMock(mockDB)
++			svc := service.NewOrderService(mockDB, metrics.NewMetrics(), zap.NewNop())
++
++			err := tt.call(svc)
++			assert.ErrorIs(t, err, outage)
++			assert.NotErrorIs(t, err, appErrors.ErrOrderNotFound)
++
++			h := handler.NewOrderHandler(svc, new(MockOrderRepository), zap.NewNop())
++			req := httptest.NewRequest(tt.method, "/", strings.NewReader(tt.body))
++			rctx := chi.NewRouteContext()
++			rctx.URLParams.Add("id", "order-123")
++			req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
++			w := httptest.NewRecorder()
++
++			tt.serve(h)(w, req)
++
++			assert.Equal(t, http.StatusInternalServerError, w.Code)
++		})
++	}
++}
