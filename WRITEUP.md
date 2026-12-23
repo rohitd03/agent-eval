@@ -51,7 +51,10 @@ All 21 diffs from round 1 (including the repeat) were reviewed by Claude, not by
 The lesson I take from this: a hidden test is only as good as the failure its author thought of.
 
 ## What I changed in how I work
-[Rohit: one or two habits you actually changed. This part has to come from you.]
+Two things I did differently during this project:
+
+- **I had the passing diffs reviewed, not only the failures.** Every serious problem in round 1 was in a run the checks had passed. The two that were clearest to test became hidden tests, so the harness now catches them by itself.
+- **I had data-loss fixes checked against a real Kafka, not only a fake.** The fake writer agreed with the code; the real broker did not. The same missing setting was in my own pipeline, and I [fixed it there too](https://github.com/rohitd03/cdc-pipeline/pull/5).
 
 ## Limits
 - One repo, five tasks, and three runs per combination at most. The intervals for the two setups overlap, so I can say I saw no difference, not that there is none.
@@ -62,4 +65,4 @@ The lesson I take from this: a hidden test is only as good as the failure its au
 - I built the harness and wrote this up with Claude's help. Claude also wrote the new tests and reviewed the diffs of other Claude models, so treat those verdicts as a starting point.
 
 Raw results: round 1 [Sonnet](results/2026-12-23-1349/REPORT.md), [Haiku](results/2026-12-23-1428/REPORT.md) and [the repeat](results/2026-12-23-1544-haiku-rerun-04/REPORT.md); round 2 [Sonnet](results/2026-12-23-sonnet-new-tests/REPORT.md) and [Haiku](results/2026-12-23-haiku-new-tests/REPORT.md).
-Code: [link, once this is published]
+Code: the harness, tasks and reference fixes are in this repository; start with the [README](README.md). The pipeline under test is [cdc-pipeline](https://github.com/rohitd03/cdc-pipeline), at commit `a7042ea`.
